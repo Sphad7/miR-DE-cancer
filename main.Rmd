@@ -1,0 +1,2617 @@
+---
+title: "Trabajo de tesis"
+author: "Cristian Herrera"
+date: "2025-06-23"
+output: html_document
+---
+Install librarys
+```{r}
+#if (!require("BiocManager", quietly = TRUE))
+#    install.packages("BiocManager")
+#BiocManager::install("edgeR")
+#BiocManager::install("multiMiR")
+#BiocManager::install("ComplexHeatmap")
+#install.packages("VennDiagram")
+#install.packages("ggvenn")
+#install.packages("ggVennDiagram")
+#BiocManager::install(version='devel')
+#BiocManager::install("RCy3")
+#install.packages("readxl")
+```
+
+load librarys
+```{r}
+library(readxl)
+library(limma)
+library(edgeR)
+library(ggplot2)
+library(MASS)
+library(dplyr)
+library(stringr)
+library(tidyr)
+library(ComplexHeatmap)
+library(circlize)
+library(factoextra)
+library(multiMiR)
+library(ggVennDiagram)
+```
+
+functions get top mirnas and export table
+```{r}
+get_top_mirnas <- function(dge, type, pair_groups) {
+  #' @title Obtener miRNAs diferencialmente expresados
+  #' @description Esta función realiza un análisis de expresión diferencial entre grupos específicos
+  #'              usando un objeto DGEList y el modelo lineal de limma con voom. Se contrasta el grupo
+  #'              especificado en `type` contra el promedio de los otros grupos en `pair_groups`.
+  #'
+  #' @param dge Objeto de clase DGEList (de edgeR) que contiene los datos de conteo y metadatos de las muestras.
+  #' @param type Cadena de texto que indica el grupo de interés (por ejemplo, "Stage_I"). Se usará como numerador del contraste.
+  #' @param pair_groups Vector de cadenas con los nombres de los grupos a comparar (por ejemplo, c("Stage_I", "Stage_IV")).
+  #'                    `type` debe estar incluido en `pair_groups`. Los otros grupos se consideran el grupo de referencia.
+  #'
+  #' @return Un data frame con los resultados del análisis de expresión diferencial ordenados por valor-p.
+  #'         Incluye estadísticas como logFC, P.Value y adj.P.Val.
+
+  keep_samples <- dge$samples$group %in% pair_groups
+  dge_filtered <- dge[, keep_samples]
+  valid_names <- levels(dge_filtered$samples$group)
+  current_groups <- dge_filtered$samples$group
+  
+  # Diseño del modelo
+  design <- model.matrix(~0 + factor(current_groups, levels = valid_names))
+  colnames(design) <- valid_names
+  
+  # Contrastes (importante usanr nombres válidos)
+  other <- setdiff(pair_groups, type)
+  contrast_formula <- paste0(type, " - (", paste(other, collapse = " + "), ")/2")
+  
+  # Transformación voom (necesario)
+  v <- voom(dge_filtered, design, plot = FALSE)
+  
+  # Ajustar modelo y contrastes
+  fit <- lmFit(v, design)
+  contrast <- makeContrasts(contrasts = contrast_formula, levels = design)
+  fit <- contrasts.fit(fit, contrast)
+  fit <- eBayes(fit)
+  
+  # Obtener resultados
+  top_de <- topTable(fit, number = Inf, sort.by = "P")
+  
+  return(top_de)
+}
+
+# Exportar tabla como csv
+export_table <- function(table, titulo) {
+  write.csv(table, paste0("tables/",titulo,".csv"), quote = FALSE, row.names = FALSE)
+}
+```
+
+funciton plot mirnas expression (filtered and original)
+```{r}
+get_plots <- function(project, pair_groups, dge, name){
+  
+  #' @title Generar gráficos de expresión de miRNAs
+  #' @description Esta función toma los resultados de expresión diferencial de miRNAs de un proyecto
+  #'              y genera datos filtrados para mostrar dos gráficos logFC, uno con los resultados originales
+  #'              y otro con los resultados filtrados. Guarda cada gráfico como PNG.
+  #'
+  #' @param project Cadena de texto con el nombre del proyecto o tipo de cáncer (por ejemplo, "COAD").
+  #' @param pair_groups Vector de grupos a comparar (por ejemplo, c("TCGA_COAD", "TCGA_LUAD", "TCGA_BRCA")).
+  #' @param dge Objeto `DGEList` con datos de expresión y grupos.
+  #' @param name Cadena con un nombre descriptivo adicional para los archivos de salida.
+  #'
+  #' @return Devuelve un data frame con los miRNAs filtrados (adj.P.Val < 0.05 y prob_pct > 95).
+  
+  top_de <- get_top_mirnas(dge, project, pair_groups)
+  top_de$miRNA <- rownames(top_de)
+  # Calcular probabilidad a partir de B
+  top_de <- top_de %>%
+  mutate(
+      prob = exp(B) / (1 + exp(B)),       # probabilidad
+      prob_pct = prob * 100               # porcentaje
+  ) %>%
+  arrange(desc(logFC)) %>%
+  mutate(
+      index = row_number(),               # índice para el eje x
+      direction = ifelse(logFC > 0, "Up", "Down")
+  )
+  
+  lims <- range(top_de$logFC)
+  lims <- c(floor(lims[1]), ceiling(lims[2]))
+  
+  # Gráfico logFC original
+  ggplot(top_de, aes(x = index, y = logFC, fill = direction)) +
+  geom_col() +
+  scale_fill_manual(values = c("Up" = "firebrick", "Down" = "darkgreen")) +
+  #geom_hline(yintercept = 0.05, linetype = "solid", color = "orange") +
+  scale_y_continuous(
+      limits = lims,
+      breaks = seq(lims[1], lims[2], by = 0.5)) +
+  theme_minimal(base_size = 14) +
+  labs(
+      title = paste0("LogFC miRNAs en ",project, " (", name, ")"),
+      x = "miRNAs",
+      y = "LogFc",
+      fill = "Expresión"
+  ) +
+  theme(
+      axis.text.x = element_blank(),
+      axis.ticks.x = element_blank(),
+      panel.grid.major.x = element_blank(),
+      plot.title = element_text(face = "bold", hjust = 0.5)
+  )
+  ggsave(paste0("results/plot_logFC_", project, "_", name, ".png"), width = 10, height = 8, bg = "white")
+  
+  # adjP < 0.05 y prob_pct < 95
+  top_de <- top_de %>%
+  filter(adj.P.Val < 0.05, prob_pct > 95) %>%
+  arrange(desc(logFC)) %>%
+  mutate(
+  index = row_number(),  # índice para graficar
+  direction = ifelse(logFC > 0, "Up", "Down")
+  )
+  
+  lims <- range(top_de$logFC)
+  lims <- c(floor(lims[1]), ceiling(lims[2]))
+  
+  # Gráfico logFC filtrado
+  ggplot(top_de, aes(x = index, y = logFC, fill = direction)) +
+  geom_col() +
+  scale_fill_manual(values = c("Up" = "firebrick", "Down" = "darkgreen")) +
+  scale_y_continuous(
+      limits = lims,
+      breaks = seq(lims[1], lims[2], by = 0.5)) +
+  theme_minimal(base_size = 14) +
+  labs(
+      title = paste0("logFC [adjP < 0.05, prob_pct > 95] de miRNAs ", project, " (", name, ")"),
+      x = "miRNAs",
+      y = "logFC",
+      fill = "Expresión"
+  ) +
+  theme(
+      axis.text.x = element_blank(),
+      axis.ticks.x = element_blank(),
+      panel.grid.major.x = element_blank(),
+      plot.title = element_text(face = "bold", hjust = 0.5)
+  )
+  ggsave(paste0("results/plot_logFC_filtered_", project, "_", name, ".png"), width = 10, height = 8, bg = "white")
+  return(top_de)
+}
+```
+
+funciton plot for compare original data vs filtered data
+```{r}
+get_plots_combined <- function(project, pair_groups, dge, name) {
+  
+  #' @title Generar un gráfico de la expresión de miRNAs entre datos originales y filtrados
+  #' @description Esta función toma los resultados de expresión diferencial de miRNAs de un proyecto
+  #'              y genera resultados filtrados para comparar en un gráfico los datos originales
+  #'              y sus datos filtrados. Guarda el gráfico como PNG.
+  #'
+  #' @param project Cadena de texto con el nombre del proyecto o tipo de cáncer (por ejemplo, "COAD").
+  #' @param pair_groups Vector de grupos a comparar (por ejemplo, c("TCGA_COAD", "TCGA_LUAD", "TCGA_BRCA")).
+  #' @param dge Objeto `DGEList` con datos de expresión y grupos.
+  #' @param name Cadena con un nombre descriptivo adicional para los archivos de salida.
+  #'
+  #' @return Devuelve un data frame con los miRNAs originales y filtrados.
+
+  top_de <- get_top_mirnas(dge, project, pair_groups)
+  top_de$miRNA <- rownames(top_de)
+  
+  # Calcular probabilidad y obtener direccion
+  top_de <- top_de %>%
+    mutate(
+      prob = exp(B) / (1 + exp(B)),
+      prob_pct = prob * 100,
+      dataset = "Original"
+    ) %>%
+    arrange(desc(logFC)) %>%
+    mutate(
+      index = row_number(),
+      direction = ifelse(logFC > 0, "Up", "Down")
+    )
+  
+  # Filtrar
+  top_de_filtered <- top_de %>%
+    filter(adj.P.Val < 0.05, prob_pct > 95) %>%
+    arrange(desc(logFC)) %>%
+    mutate(
+      index = row_number(),
+      dataset = "Filtrado",
+      direction = ifelse(logFC > 0, "Up", "Down")
+    )
+  
+  combined <- bind_rows(top_de, top_de_filtered)
+  
+  # ajustar limites del eje Y
+  lims <- range(combined$logFC)
+  lims <- c(floor(lims[1]), ceiling(lims[2]))
+
+  dataset_colors <- c("Original" = "#1f77b4", "Filtrado" = "#ff7f0e")
+  dataset_fills  <- c("Original" = "#1f77b4", "Filtrado" = "#ff7f0e")
+  
+  p <- ggplot(combined, aes(x = index, y = logFC, group = dataset)) +
+    geom_area(aes(fill = dataset), alpha = 0.3, position = "identity") +
+    geom_line(aes(color = dataset), size = 1) +
+    geom_hline(yintercept = 2, linetype = "dashed", color = "red", size = 0.5) +
+    geom_hline(yintercept = -2, linetype = "dashed", color = "red", size = 0.5) +
+    scale_fill_manual(values = dataset_fills) +
+    scale_color_manual(values = dataset_colors) +
+    scale_y_continuous(limits = lims, breaks = seq(lims[1], lims[2], by = 0.5)) +
+    theme_minimal(base_size = 14) +
+    labs(
+      title = paste0("Comparación logFC miRNAs en ", project, " (", name, ")"),
+      x = "miRNAs ordenados por logFC",
+      y = "logFC",
+      fill = "Dataset",
+      color = "Dataset"
+    ) +
+    theme(
+      axis.text.x = element_blank(),
+      axis.ticks.x = element_blank(),
+      panel.grid.major.x = element_blank(),
+      plot.title = element_text(face = "bold", hjust = 0.5),
+      legend.position = "top"
+    )
+  
+  ggsave(paste0("results/plot_logFC_combined_", project, "_", name, ".png"), p, width = 12, height = 7, bg = "white")
+  print(p)
+  
+  return(combined)
+}
+```
+
+function plot for compare mirnas expression (original data vs balanced data)
+```{r}
+get_plots_combined_ob <- function(table_original, table_balanced, cancer_type) {
+    
+  #' @title Generar un gráfico con expresión de miRNAs entre diferentes tipos de cancer,
+  #'        para datos originales (cantidad de casos original) y datos balanceados (cantidad de casos reducida).
+  #' @description Esta función toma los resultados de expresión diferencial de miRNAs entre un tipo de cancer 
+  #'              en su version original y su verison balanceada generando un gráfico logFC comparativo.
+  #'              Guarda el gráfico como PNG.
+  #'
+  #' @param table_original data frame con los miRNAs diferencialmente expresados entre etapas de un proyecto original.
+  #' @param table_balanced data frame con los miRNAs diferencialmente expresados entre etapas de un proyecto balanceado.
+  #' @param cancer_type Cadena de texto con el nombre del proyecto (por ejemplo, "COAD").
+  #'
+  #' @return Devuelve un data frame con los miRNAs diferencialmente expresados combinado clasificados segun su logFC
+  #'          y etiqutado como "Original" y "Balanceado".
+
+  # Preprocesar tabla original
+  table_original$miRNA <- rownames(table_original)
+  table_original <- table_original %>%
+    arrange(desc(logFC)) %>%
+    mutate(
+      index = row_number(),
+      prob = exp(B) / (1 + exp(B)),
+      prob_pct = prob * 100,
+      direction = ifelse(logFC > 0, "Up", "Down"),
+      dataset = "Original"
+    )
+  
+  # Filtrar
+  table_original <- table_original %>%
+    filter(adj.P.Val < 0.05, prob_pct > 95) %>%
+    arrange(desc(logFC)) %>%
+    mutate(
+      index = row_number(),
+      direction = ifelse(logFC > 0, "Up", "Down")
+    )
+  
+  # Preprocesar tabla balanceada
+  table_balanced$miRNA <- rownames(table_balanced)
+  table_balanced <- table_balanced %>%
+    arrange(desc(logFC)) %>%
+    mutate(
+      index = row_number(),
+      prob = exp(B) / (1 + exp(B)),
+      prob_pct = prob * 100,
+      direction = ifelse(logFC > 0, "Up", "Down"),
+      dataset = "Balanceado"
+    )
+  
+  # Filtrar
+  table_balanced <- table_balanced %>%
+    filter(adj.P.Val < 0.05, prob_pct > 95) %>%
+    arrange(desc(logFC)) %>%
+    mutate(
+      index = row_number(),
+      direction = ifelse(logFC > 0, "Up", "Down")
+    )
+  
+  # Unir ambas tablas
+  combined <- bind_rows(table_original, table_balanced)
+  
+  # Definir límites Y
+  lims <- range(combined$logFC)
+  lims <- c(floor(lims[1]) - 1, ceiling(lims[2]) + 1)
+  
+  # Colores
+  dataset_colors <- c("Original" = "#1f77b4", "Balanceado" = "#ff7f0e")
+  
+  # Graficar
+  p <- ggplot(combined, aes(x = index, y = logFC, group = dataset)) +
+    geom_area(aes(fill = dataset), alpha = 0.3, position = "identity") +
+    geom_line(aes(color = dataset), size = 1) +
+    geom_hline(yintercept = 2, linetype = "dashed", color = "red", size = 0.5) +
+    geom_hline(yintercept = -2, linetype = "dashed", color = "red", size = 0.5) +
+    scale_fill_manual(values = dataset_colors) +
+    scale_color_manual(values = dataset_colors) +
+    scale_y_continuous(
+      limits = lims,
+      breaks = seq(lims[1], lims[2], by = 0.5)
+    ) +
+    theme_minimal(base_size = 14) +
+    labs(
+      title = paste0("Comparación logFC miRNAs en ", cancer_type, " (Filtrados)"),
+      x = "miRNAs ordenados por logFC",
+      y = "logFC",
+      fill = "Dataset",
+      color = "Dataset"
+    ) +
+    theme(
+      axis.text.x = element_blank(),
+      axis.ticks.x = element_blank(),
+      panel.grid.major.x = element_blank(),
+      plot.title = element_text(face = "bold", hjust = 0.5),
+      legend.position = "top"
+    )
+  
+  ggsave(paste0("results/plot_logFC_combined_original_vs_balanced_", cancer_type, ".png"), p, width = 10, height = 7, bg = "white")
+  print(p)
+  
+  return(combined)
+}
+```
+
+function plot bars for compare number of mirnas in original data vs filtered data (for 3 groups)
+```{r}
+get_plotbar <- function(project_1, project_2, project_3, pair_groups, dge, name, text){
+  
+  #' @title Generar gráficos de barras con numeros totales de miRNAs diferencialmente expresados de cada proyecto
+  #'        en cada condición.
+  #' @description Esta función toma los resultados de expresión diferencial de miRNAs originales y genera 
+  #'              resultados filtrados según adj.P.Val y probabilidad para hacer dos graficos de barras
+  #'              que muestran la cantidad de miRNAs que cumplen con las condiciones y los que no. 
+  #'              Guarda cada gráfico como PNG.
+  #'
+  #' @param project_1 Cadena de texto con el nombre del proyecto o tipo de cáncer (por ejemplo, "TCGA_COAD").
+  #' @param project_2 Cadena de texto con el nombre del proyecto o tipo de cáncer (por ejemplo, "TCGA_LUAD").
+  #' @param project_3 Cadena de texto con el nombre del proyecto o tipo de cáncer (por ejemplo, "TCGA_BRCA").
+  #' @param pair_groups Vector de grupos a comparar (por ejemplo, c("TCGA_COAD", "TCGA_LUAD", "TCGA_BRCA")).
+  #' @param dge Objeto `DGEList` con datos de expresión y grupos.
+  #' @param name Cadena con un nombre descriptivo para los graficos.
+  #' @param text Cadena con un nombre descriptivo adicional para los archivos de salida.
+  #'
+  #' @return Devuelve un data frame con los miRNAs miRNAs diferencialmente expresados originales y filtrados.
+  
+  # helper para procesar
+  process_project <- function(project_name) {
+    df <- get_top_mirnas(dge, project_name, pair_groups)
+    df$miRNA <- rownames(df)
+    
+    df <- df %>%
+      mutate(
+        prob = exp(B) / (1 + exp(B)),
+        prob_pct =  round(prob * 100, 2),
+        direction = ifelse(logFC > 0, "Up", "Down"),
+        index = row_number()
+      )
+    
+    df$project <- project_name
+    return(df)
+  }
+  
+  df1 <- process_project(project_1)
+  df2 <- process_project(project_2)
+  df3 <- process_project(project_3)
+  combined_df <- bind_rows(df1, df2, df3)
+  
+  # Clasificar segun probabilidad
+  combined_df <- combined_df %>%
+    mutate(
+      prob_class = ifelse(prob_pct >= 95, "≥95%", "<95%"),
+      adj_class = ifelse(adj.P.Val >= 0.05, "≥0.05", "<0.05")
+    )
+  
+  # Contar por cada grupo por proyecto
+  bar_data <- combined_df %>%
+    group_by(project, prob_class) %>%
+    summarise(num_mirnas = n(), .groups = "drop")
+  
+  # eliminar NA
+  bar_data <- combined_df %>%
+  filter(!is.na(prob_class)) %>%
+  group_by(project, prob_class) %>%
+  summarise(num_mirnas = n(), .groups = "drop")
+  
+  bar_data$prob_class <- factor(bar_data$prob_class, levels = c("≥95%", "<95%"))
+  
+  # Gráfico de barras 1
+  p <- ggplot(bar_data, aes(x = project, y = num_mirnas, fill = prob_class)) +
+  geom_bar(stat = "identity", position = position_dodge(width = 0.7), width = 0.6) +
+  geom_text(
+    aes(label = num_mirnas),
+    position = position_dodge(width = 0.7),
+    vjust = -0.5,                     
+    size = 4,     
+    fontface = "bold"                   
+  ) +
+  theme_minimal(base_size = 15) +
+  scale_fill_manual(values = c("≥95%" = "#1f77b4", "<95%" = "#ff7f0e")) +
+  labs(
+    title = paste0("Comparación de DE miRNAs según umbral de probabilidad ", name),
+    x = "Proyecto",
+    y = "Número de miRNAs",
+    fill = "Probabilidad"
+  ) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5),
+    legend.position = "top"
+  )
+  print(p)
+  ggsave(paste0("results/barplot_probComparison_", text, ".png"),
+         plot = p, width = 12, height = 6, bg = "white")
+  
+  # Contar por cada grupo por proyecto
+  bar_data <- combined_df %>%
+    group_by(project, adj_class) %>%
+    summarise(num_mirnas = n(), .groups = "drop")
+  
+  # eliminar NA
+  bar_data <- combined_df %>%
+  filter(!is.na(adj_class)) %>%
+  group_by(project, adj_class) %>%
+  summarise(num_mirnas = n(), .groups = "drop")
+  
+  bar_data$adj_class <- factor(bar_data$adj_class, levels = c("≥0.05", "<0.05"))
+  
+  # Gráfico de barras 2
+  p <- ggplot(bar_data, aes(x = project, y = num_mirnas, fill = adj_class)) +
+  geom_bar(stat = "identity", position = position_dodge(width = 0.7), width = 0.6) +
+  geom_text(
+    aes(label = num_mirnas),
+    position = position_dodge(width = 0.7),
+    vjust = -0.5,
+    size = 4,
+    fontface = "bold"
+  ) +
+  theme_minimal(base_size = 15) +
+  scale_fill_manual(values = c("≥0.05" = "#1f77b4", "<0.05" = "#ff7f0e")) +
+  labs(
+    title = paste0("Comparación de DE miRNAs según adj.P.Val ", name),
+    x = "Proyecto",
+    y = "Número de miRNAs",
+    fill = "adj.P.Val"
+  ) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5),
+    legend.position = "top"
+  )
+  print(p)
+  ggsave(paste0("results/barplot_adjPComparison_", text, ".png"),
+         plot = p, width = 12, height = 6, bg = "white")
+  
+  
+  combined_df <- combined_df %>%
+  filter(adj.P.Val < 0.05, prob_pct > 95)
+  
+  # Contar por cada grupo por proyecto
+  bar_data <- combined_df %>%
+    group_by(project) %>%
+    summarise(num_mirnas = n(), .groups = "drop")
+  
+  return(bar_data)
+}
+```
+
+function plot bars for compare DE mirnas in 3 projects (original data vs balanced data)
+```{r}
+get_plotbar_combined <- function(project_1, project_2, project_3, pair_groups, dge_original, dge_balanced, name = "", text = ""){
+  
+  #' @title Generar gráficos de barras con numero de miRNAs diferencialmente expresados entre 
+  #'        datos originales (cantidad original) y balanceados (cantidad reducida) en cada condición.
+  #' @description Esta función toma los resultados de expresión diferencial de miRNAs entre datos originales
+  #'              y balanceados de cada proyecto generando dos gráficos de barras comparativos (adj.P.Val y probabilidad)
+  #'              para cada uno de los tres proyectos.
+  #'              Guarda cada gráfico como PNG.
+  #'
+  #' @param project_1 Cadena de texto con el nombre del proyecto o tipo de cáncer (por ejemplo, "TCGA_COAD").
+  #' @param project_2 Cadena de texto con el nombre del proyecto o tipo de cáncer (por ejemplo, "TCGA_LUAD").
+  #' @param project_3 Cadena de texto con el nombre del proyecto o tipo de cáncer (por ejemplo, "TCGA_BRCA").
+  #' @param pair_groups Vector de grupos a comparar (por ejemplo, c("TCGA_COAD", "TCGA_LUAD", "TCGA_BRCA")).
+  #' @param dge_original Objeto `DGEList` con datos de expresión y grupos cantidad de casos original.
+  #' @param dge_balanced Objeto `DGEList` con datos de expresión y grupos cantidad de casos reducidad (balanceados).
+  #' @param name Cadena con un nombre descriptivo para los graficos.
+  #' @param text Cadena con un nombre descriptivo adicional para los archivos de salida.
+  #'
+  #' @return Devuelve un data frame con los miRNAs diferencialmente expresados filtrados par los datos originales y 
+  #'         datos balanceados.
+  
+  # Helper para procesar cada dataset
+  process_project <- function(project_name, dge, dataset_label) {
+    df <- get_top_mirnas(dge, project_name, pair_groups)
+    df$miRNA <- rownames(df)
+    
+    df <- df %>%
+      mutate(
+        prob = exp(B) / (1 + exp(B)),
+        prob_pct = round(prob * 100, 2),
+        direction = ifelse(logFC > 0, "Up", "Down"),
+        index = row_number(),
+        dataset = dataset_label,
+        project = project_name
+      )
+    
+    return(df)
+  }
+  
+  # Procesar ambos datasets
+  df_original <- bind_rows(
+    process_project(project_1, dge_original, "Original"),
+    process_project(project_2, dge_original, "Original"),
+    process_project(project_3, dge_original, "Original")
+  )
+  
+  df_balanced <- bind_rows(
+    process_project(project_1, dge_balanced, "Balanceado"),
+    process_project(project_2, dge_balanced, "Balanceado"),
+    process_project(project_3, dge_balanced, "Balanceado")
+  )
+  
+  # Unir ambos conjuntos
+  combined_df <- bind_rows(df_original, df_balanced)
+  
+  # Clasificaciones
+  combined_df <- combined_df %>%
+    mutate(
+      prob_class = ifelse(prob_pct >= 95, "≥95%", "<95%"),
+      adj_class = ifelse(adj.P.Val >= 0.05, "≥0.05", "<0.05")
+    )
+  
+  # === Gráfico de Probabilidad ===
+  bar_prob <- combined_df %>%
+    filter(!is.na(prob_class)) %>%
+    group_by(project, prob_class, dataset) %>%
+    summarise(num_mirnas = n(), .groups = "drop") %>%
+    mutate(prob_class = factor(prob_class, levels = c("≥95%", "<95%")))
+  
+  # Calcular total por proyecto y dataset
+  totals_prob <- bar_prob %>%
+    group_by(project, dataset) %>%
+    summarise(total = sum(num_mirnas), .groups = "drop")
+  
+  p1 <- ggplot(bar_prob, aes(x = project, y = num_mirnas, fill = prob_class)) +
+    geom_bar(stat = "identity", position = position_dodge(width = 0.7), width = 0.6) +
+    geom_text(aes(label = num_mirnas), 
+              position = position_dodge(width = 0.7), 
+              vjust = -0.3, size = 4) +
+    geom_text(data = totals_prob, aes(x = project, y = total + 2, label = paste0("Total: ", total)),
+              inherit.aes = FALSE,
+              size = 4.5, fontface = "bold", vjust = -0.7) +
+    facet_wrap(~dataset) +
+    theme_minimal(base_size = 14) +
+    scale_fill_manual(values = c("≥95%" = "#ff7f0e", "<95%" = "#1f77b4")) +
+    labs(
+      title = paste0("Comparación de miRNAs por probabilidad - ", name),
+      x = "Proyecto",
+      y = "Número de miRNAs",
+      fill = "Probabilidad"
+    ) +
+    theme(
+      plot.title = element_text(face = "bold", hjust = 0.5),
+      legend.position = "top"
+    )
+
+  ggsave(paste0("results/barplot_probComparison_COMBINED_", text, ".png"),
+         plot = p1, width = 14, height = 8, bg = "white")
+  
+  print(p1)
+  
+  # === Gráfico de adj.P.Val ===
+  bar_adj <- combined_df %>%
+    filter(!is.na(adj_class)) %>%
+    group_by(project, adj_class, dataset) %>%
+    summarise(num_mirnas = n(), .groups = "drop") %>%
+    mutate(adj_class = factor(adj_class, levels = c("≥0.05", "<0.05")))
+  
+  # Totales
+  totals_adj <- bar_adj %>%
+    group_by(project, dataset) %>%
+    summarise(total = sum(num_mirnas), .groups = "drop")
+  
+  p2 <- ggplot(bar_adj, aes(x = project, y = num_mirnas, fill = adj_class)) +
+    geom_bar(stat = "identity", position = position_dodge(width = 0.7), width = 0.6) +
+    geom_text(aes(label = num_mirnas),
+              position = position_dodge(width = 0.7),
+              vjust = -0.3, size = 4) +
+    geom_text(data = totals_adj, aes(x = project, y = total + 2, label = paste0("Total: ", total)),
+              inherit.aes = FALSE,
+              size = 4.5, fontface = "bold", vjust = -0.7) +
+    facet_wrap(~dataset) +
+    theme_minimal(base_size = 14) +
+    scale_fill_manual(values = c("≥0.05" = "#1f77b4", "<0.05" = "#ff7f0e")) +
+    labs(
+      title = paste0("Comparación de miRNAs por adj.P.Val - ", name),
+      x = "Proyecto",
+      y = "Número de miRNAs",
+      fill = "adj.P.Val"
+    ) +
+    theme(
+      plot.title = element_text(face = "bold", hjust = 0.5),
+      legend.position = "top"
+    )
+
+  ggsave(paste0("results/barplot_adjPComparison_COMBINED_", text, ".png"),
+         plot = p2, width = 14, height = 8, bg = "white")
+  
+  print(p2)
+  
+  # Retornar tabla final de miRNAs significativos en ambos conjuntos
+  final_table <- combined_df %>%
+    filter(adj.P.Val < 0.05, prob_pct > 95) %>%
+    group_by(project, dataset) %>%
+    summarise(num_mirnas = n(), .groups = "drop")
+  
+  return(final_table)
+}
+```
+
+function plot for Stages
+```{r}
+get_plot_stages <- function(table, stage, name){
+    
+  #' @title Generar un gráfico con expresión de miRNAs entre diferentes estapas de cancer en un mismo proyecto (tipo de cancer)
+  #' @description Esta función toma los resultados de expresión diferencial de miRNAs entre dos etapas del cancer 
+  #'              de un proyecto generando una gráficos logFC.
+  #'              Guarda cada gráfico como PNG.
+  #'
+  #' @param table data frame con los miRNAs diferencialmente expresados de un proyecto.
+  #' @param stage Cadena de texto con el nombre de las etapas a comparar (por ejemplo, "stage Iv - stage I").
+  #' @param name Cadena con un nombre descriptivo para el grafico.
+  #'
+  #' @return Devuelve un data frame con los miRNAs diferencialmente expresados clasificados segun su logFC.
+  
+  table$miRNA <- rownames(table)
+  table <- table %>%
+    arrange(desc(logFC)) %>%
+    mutate(
+      index = row_number(),               # índice para el eje x
+      direction = ifelse(logFC > 0, "Up", "Down")
+    )
+  
+  lims <- range(table$logFC)
+  lims <- c(floor(lims[1]) - 1, ceiling(lims[2]) + 1)
+  
+  ggplot(table, aes(x = index, y = logFC, fill = direction)) +
+    geom_col() +
+    scale_fill_manual(values = c("Up" = "firebrick", "Down" = "darkgreen")) +
+    scale_y_continuous(
+      limits = lims,
+      breaks = seq(lims[1], lims[2], by = 0.5)) +
+    theme_minimal(base_size = 14) +
+    labs(
+      title = paste0("logFC de miRNAs en ", stage, " (", name, ")"),
+      x = "miRNAs",
+      y = "logFC",
+      fill = "Expresión"
+    ) +
+    theme(
+      axis.text.x = element_blank(),
+      axis.ticks.x = element_blank(),
+      panel.grid.major.x = element_blank(),
+      plot.title = element_text(face = "bold", hjust = 0.5)
+    )
+  ggsave(paste0("results/plot_logFC_stage_", stage, "_", name, ".png"), width = 10, height = 8, bg = "white")
+  return(table)
+}
+```
+
+function plot for compare mirnas expression in one project by stages  (original data vs balanced data)
+```{r}
+get_plot_stages_combined <- function(table_original, table_balanced, cancer_type, name) {
+    
+  #' @title Generar un gráfico con expresión de miRNAs entre diferentes estapas de cancer en un mismo proyecto (tipo de cancer),
+  #'        para datos originales (cantidad de casos original) y datos balanceados (cantidad de casos reducida).
+  #' @description Esta función toma los resultados de expresión diferencial de miRNAs entre dos etapas del cancer 
+  #'              de un proyecto en su version original y su verison balanceada generando un gráfico logFC comparativo.
+  #'              Guarda el gráfico como PNG.
+  #'
+  #' @param table_original data frame con los miRNAs diferencialmente expresados entre etapas de un proyecto original.
+  #' @param table_balanced data frame con los miRNAs diferencialmente expresados entre etapas de un proyecto balanceado.
+  #' @param cancer_type Cadena de texto con el nombre del proyecto (por ejemplo, "COAD").
+  #' @param name Cadena con un nombre descriptivo para el grafico (por ejemplo, "stage IV - stage I").
+  #'
+  #' @return Devuelve un data frame con los miRNAs diferencialmente expresados combinado clasificados segun su logFC
+  #'          y etiqutado como "Original" y "Balanceado".
+
+  # Preprocesar tabla original
+  table_original$miRNA <- rownames(table_original)
+  table_original <- table_original %>%
+    arrange(desc(logFC)) %>%
+    mutate(
+      index = row_number(),
+      direction = ifelse(logFC > 0, "Up", "Down"),
+      dataset = "Original"
+    )
+  
+  # Preprocesar tabla balanceada
+  table_balanced$miRNA <- rownames(table_balanced)
+  table_balanced <- table_balanced %>%
+    arrange(desc(logFC)) %>%
+    mutate(
+      index = row_number(),
+      direction = ifelse(logFC > 0, "Up", "Down"),
+      dataset = "Balanceado"
+    )
+  
+  # Unir ambas tablas
+  combined <- bind_rows(table_original, table_balanced)
+  
+  # Definir límites Y
+  lims <- range(combined$logFC)
+  lims <- c(floor(lims[1]) - 1, ceiling(lims[2]) + 1)
+  
+  # Colores
+  dataset_colors <- c("Original" = "#1f77b4", "Balanceado" = "#ff7f0e")
+  
+  # Graficar
+  p <- ggplot(combined, aes(x = index, y = logFC, group = dataset)) +
+    geom_area(aes(fill = dataset), alpha = 0.3, position = "identity") +
+    geom_line(aes(color = dataset), size = 1) +
+    geom_hline(yintercept = 2, linetype = "dashed", color = "red", size = 0.5) +
+    geom_hline(yintercept = -2, linetype = "dashed", color = "red", size = 0.5) +
+    scale_fill_manual(values = dataset_colors) +
+    scale_color_manual(values = dataset_colors) +
+    scale_y_continuous(
+      limits = lims,
+      breaks = seq(lims[1], lims[2], by = 0.5)
+    ) +
+    theme_minimal(base_size = 14) +
+    labs(
+      title = paste0("Comparación logFC miRNAs en ", cancer_type, " (", name, ")"),
+      x = "miRNAs ordenados por logFC",
+      y = "logFC",
+      fill = "Dataset",
+      color = "Dataset"
+    ) +
+    theme(
+      axis.text.x = element_blank(),
+      axis.ticks.x = element_blank(),
+      panel.grid.major.x = element_blank(),
+      plot.title = element_text(face = "bold", hjust = 0.5),
+      legend.position = "top"
+    )
+  
+  ggsave(paste0("results/plot_logFC_stage_combined_", cancer_type, "_", name, ".png"), p, width = 10, height = 7, bg = "white")
+  print(p)
+  
+  return(combined)
+}
+```
+
+function for reduce data
+```{r}
+reduce <- function(clinical_data, counts_data, numer){
+  
+  #' @title Reducir y balancear datos clínicos y de expresión
+  #' @description Esta función toma datos clínicos y de expresión (conteos) y selecciona un número
+  #'              equilibrado de muestras por etapa del cáncer (I a IV). Devuelve un conjunto balanceado
+  #'              con las muestras en orden y listas para análisis.
+  #'
+  #' @param clinical_data Data frame con información clínica, debe contener la columna `ajcc_stage` y `file_name`.
+  #' @param counts_data Matriz o data frame con conteos de expresión (genes/miRNAs en filas, muestras en columnas).
+  #' @param numer Número de muestras a tomar por cada etapa para balancear el conjunto.
+  #'
+  #' @return Una lista con tres elementos:
+  #'   \itemize{
+  #'     \item \code{clinical}: Tabla clínica filtrada y ordenada.
+  #'     \item \code{counts}: Matriz de expresión filtrada y ordenada.
+  #'     \item \code{group}: Factor con las etiquetas de etapa (\code{ajcc_stage}) de cada muestra.
+  #'   }
+
+  set.seed(123)
+  etapas <- c("Stage_I", "Stage_II", "Stage_III", "Stage_IV")
+  clinical_etapas <- clinical_data %>% 
+    filter(ajcc_stage %in% etapas)
+  
+  # igualar todos los grupos al tamaño menor del grupo
+  balanced_clinical <- clinical_etapas %>%
+    group_by(ajcc_stage) %>%
+    slice_sample(n = numer) %>%
+    ungroup()
+  
+  # Filtrar conteos y tabla clínica
+  common_samples <- intersect(colnames(counts_data), balanced_clinical$file_name)
+  counts_filtered <- counts_data[, common_samples, drop = FALSE]
+  clinical_filtered <- balanced_clinical[balanced_clinical$file_name %in% common_samples, ]
+  clinical_filtered <- clinical_filtered[match(colnames(counts_filtered), clinical_filtered$file_name), ]
+  group_filtered <- factor(clinical_filtered$ajcc_stage)
+  
+  # Validación
+  stopifnot(ncol(counts_filtered) == nrow(clinical_filtered))
+  stopifnot(all(colnames(counts_filtered) == clinical_filtered$file_name))
+  
+  return(list(
+    clinical = clinical_filtered,
+    counts = counts_filtered,
+    group = group_filtered
+  ))
+}
+```
+
+function plot PCA
+```{r}
+plot_pca <- function(dge, de, tipe, tittle_, comparison_type = "projects"){
+    
+  #' @title Generar un PCA para análisis de expresión de miRNAs
+  #' @description Esta función genera un PCA basado en miRNAs diferencialmente expresados,
+  #'              comparando entre etapas de cáncer o entre diferentes tipos de cáncer.
+  #'
+  #' @param dge Objeto DGEList con datos de expresión y grupos
+  #' @param de Vector de miRNAs diferencialmente expresados
+  #' @param tipe Nombre del proyecto o tipo de análisis (ej. "COAD")
+  #' @param tittle_ Título descriptivo para el gráfico
+  #' @param comparison_type Tipo de comparación:
+  #'        "projects" - entre proyectos (default),
+  #'        "stage_IV_vs_I" - entre etapas IV y I,
+  #'        "stage_III_vs_I" - entre etapas III y I
+  
+  # Selección de muestras según el tipo de comparación
+  if(comparison_type == "stage_IV_vs_I"){
+    selected_samples <- dge$samples$group %in% c("Stage_I", "Stage_IV")
+    log_counts <- cpm(dge, log = TRUE)[de, selected_samples]
+    project_label <- factor(dge$samples$group[selected_samples])
+  } else if(comparison_type == "stage_III_vs_I"){
+    selected_samples <- dge$samples$group %in% c("Stage_I", "Stage_III")
+    log_counts <- cpm(dge, log = TRUE)[de, selected_samples]
+    project_label <- factor(dge$samples$group[selected_samples])
+  } else {
+    log_counts <- cpm(dge, log = TRUE)[de,]
+    project_label <- factor(dge$samples$group)
+  }
+  
+  # Análisis PCA
+  pca_res <- prcomp(t(log_counts), center = TRUE, scale. = TRUE)
+  var_explained <- (pca_res$sdev^2) / sum(pca_res$sdev^2)
+  var_explained_acum <- cumsum(var_explained)
+  
+  # varianza explicada
+  png(filename = paste0("results/variance_explained_", tipe, ".png"), width = 800, height = 600)
+  plot(var_explained_acum, type = "b", pch = 19, col = "blue",
+       xlab = "Número de Componentes Principales", 
+       ylab = "Varianza Explicada Acumulada",
+       main = paste("Varianza Explicada Acumulada -", tittle_))
+  abline(h = 0.99, col = "red", lty = 2)
+  grid()
+  dev.off()
+
+  # PCA
+  p2 <- fviz_pca_ind(pca_res,
+               axes = c(1, 2),
+               geom.ind = "point",
+               col.ind = project_label,
+               palette = "npg", # Usando una paleta predefinida de ggpubr
+               ellipse.type = "confidence",
+               title = tittle_,
+               repel = TRUE)
+  
+  ggsave(paste0("results/PCA_", tipe, "_", comparison_type, ".png"), plot = p2, 
+         width = 8, height = 6, dpi = 300, bg = "white")
+  
+  return(list(pca_results = pca_res, variance_explained = var_explained, plot = p2))
+}
+```
+
+function plot heatmap
+```{r}
+plot_heatmap <- function(dge, de_mirnas, project_name, plot_title, 
+                        comparison_type = "projects", 
+                        width = 1800, height = 1200,
+                        colors = NULL,
+                        font_sizes = list(title = 25, labels = 20, legend = 18)){
+      
+  #' @title Generar un heatmap de expresión de miRNAs
+  #' @description Genera un heatmap de expresión de miRNAs diferencialmente expresados
+  #'              usando el paquete ComplexHeatmap.
+  #'
+  #' @param dge Objeto DGEList con datos de expresión y metadatos
+  #' @param de_mirnas Vector de miRNAs diferencialmente expresados
+  #' @param project_name Nombre del proyecto (para nombrar el archivo de salida)
+  #' @param plot_title Título para el heatmap
+  #' @param comparison_type Tipo de comparación:
+  #'        "stage_IV_vs_I" - Comparación entre etapas IV y I
+  #'        "stage_III_vs_I" - Comparación entre etapas III y I
+  #'        "projects" - Comparación entre proyectos (default)
+  #' @param width Ancho de la imagen en píxeles
+  #' @param height Alto de la imagen en píxeles
+  #' @param colors Lista opcional de colores para los grupos
+  #' @param font_sizes Lista con tamaños de fuente para diferentes elementos
+  
+  # Validar miRNAs
+  valid_mirnas <- de_mirnas[de_mirnas %in% rownames(dge$counts)]
+  if (length(valid_mirnas) == 0) {
+    stop("Ningún miRNA proporcionado se encuentra en los datos de expresión")
+  }
+  
+  # Selección de muestras y configuración
+  if (comparison_type == "stage_IV_vs_I") {
+    selected_samples <- dge$samples$group %in% c("Stage_I", "Stage_IV")
+    log_counts <- cpm(dge, log = TRUE)[valid_mirnas, selected_samples]
+    sample_groups <- dge$samples$group[selected_samples]
+    comparison_label <- "Stage_I & Stage_IV"
+    
+    if (is.null(colors)) {
+      colors <- list(Stage = c("Stage_I" = "blue", "Stage_IV" = "red"))
+    }
+    
+  } else if (comparison_type == "stage_III_vs_I") {
+    selected_samples <- dge$samples$group %in% c("Stage_I", "Stage_III")
+    log_counts <- cpm(dge, log = TRUE)[valid_mirnas, selected_samples]
+    sample_groups <- dge$samples$group[selected_samples]
+    comparison_label <- "Stage_I & Stage_III"
+    
+    if (is.null(colors)) {
+      colors <- list(Stage = c("Stage_I" = "blue", "Stage_III" = "red"))
+    }
+    
+  } else {
+    # Caso por defecto: comparación entre proyectos
+    log_counts <- cpm(dge, log = TRUE)[valid_mirnas, ]
+    project_order <- c("TCGA_COAD", "TCGA_LUAD", "TCGA_BRCA")
+    sample_groups <- dge$samples$group
+    ordered_indices <- order(factor(sample_groups, levels = project_order))
+    
+    log_counts <- log_counts[, ordered_indices]
+    sample_groups <- sample_groups[ordered_indices]
+    comparison_label <- ""
+    
+    if (is.null(colors)) {
+      colors <- list(Stage = c(
+        "TCGA_COAD" = "blue",
+        "TCGA_LUAD" = "orange",
+        "TCGA_BRCA" = "purple"
+      ))
+    }
+  }
+
+  # Normalización por fila [-2, 2]
+  normalize_row <- function(x) {
+    if (max(x) == min(x)) return(rep(0, length(x)))
+    4 * ((x - min(x)) / (max(x) - min(x))) - 2
+  }
+  log_counts_scaled <- t(apply(log_counts, 1, normalize_row))
+
+  color_scale <- circlize::colorRamp2(c(-2, 0, 2), c("darkgreen", "white", "darkred"))
+  
+  # anotaciones
+  ha <- ComplexHeatmap::HeatmapAnnotation(
+    Group = sample_groups, 
+    col = colors,
+    annotation_legend_param = list(
+      Group = list(
+        title_gp = gpar(fontsize = font_sizes$legend),
+        labels_gp = gpar(fontsize = font_sizes$legend), 
+        legend_height = unit(4, "cm"),  
+        legend_width = unit(1, "cm")    
+      )
+    )
+  )
+
+  # heatmap
+  heat <- ComplexHeatmap::Heatmap(
+    log_counts_scaled,
+    name = "Expresión Normalizada", 
+    show_row_names = TRUE, 
+    show_column_names = FALSE,
+    column_title = plot_title, 
+    column_title_gp = gpar(fontsize = font_sizes$title, fontface = "bold"),
+    row_title = paste("miRNAs DE -", comparison_label),
+    row_title_gp = gpar(fontsize = font_sizes$labels),
+    clustering_distance_rows = "euclidean",
+    clustering_distance_columns = "euclidean", 
+    cluster_rows = FALSE, 
+    col = color_scale,
+    top_annotation = ha,
+    column_split = sample_groups,
+    heatmap_legend_param = list(
+      title_gp = gpar(fontsize = font_sizes$legend),  
+      labels_gp = gpar(fontsize = font_sizes$legend),
+      legend_height = unit(3, "cm"),
+      legend_width = unit(1, "cm")
+    )
+  )
+
+  png(paste0("results/Heatmap_", project_name, ".png"), 
+      width = width, height = height)
+  ComplexHeatmap::draw(heat)  
+  dev.off()
+}
+```
+
+function venn diagram for stages
+```{r}
+plot_venn_diagram <- function(table_coad, table_luad, table_brca, direction = "All", output_dir = "results") {
+  # Crear directorio si no existe
+  if (!dir.exists(output_dir)) {
+    dir.create(output_dir, recursive = TRUE)
+  }
+  
+  # Filtrar según la dirección indicada
+  if (direction == "Up") {
+    venn_data <- list(
+      COAD = rownames(table_coad %>% filter(direction == "Up")),
+      LUAD = rownames(table_luad %>% filter(direction == "Up")),
+      BRCA = rownames(table_brca %>% filter(direction == "Up"))
+    )
+    color <- "red"
+    file_name <- "Venn_diagram_stages_UP.png"
+    title <- "Venn diagram de Up DE miRNAs en estadios por tejido"
+    
+  } else if (direction == "Down") {
+    venn_data <- list(
+      COAD = rownames(table_coad %>% filter(direction == "Down")),
+      LUAD = rownames(table_luad %>% filter(direction == "Down")),
+      BRCA = rownames(table_brca %>% filter(direction == "Down"))
+    )
+    color <- "green"
+    file_name <- "Venn_diagram_stages_DOWN.png"
+    title <- "Venn diagram de Down DE miRNAs en estadios por tejido"
+    
+  } else {  # All
+    venn_data <- list(
+      COAD = rownames(table_coad),
+      LUAD = rownames(table_luad),
+      BRCA = rownames(table_brca)
+    )
+    color <- "skyblue"
+    file_name <- "Venn_diagram_stages.png"
+    title <- "Venn diagram de DE miRNAs en estadios por tejido"
+  }
+  
+  # Crear diagrama y guardarlo
+  png(filename = file.path(output_dir, file_name), width = 800, height = 600)
+  print(
+    ggVennDiagram(venn_data, label_alpha = 0, label = "count") +
+      scale_fill_gradient(low = "white", high = color) +
+      labs(title = title) +
+      theme(text = element_text(size = 14))
+  )
+  dev.off()
+}
+```
+
+------------------------------------load data
+```{r}
+path_counts_coad <- "data/count_data_coad.csv"
+path_clinical_coad <- "data/clinical_data_coad.csv"
+intogen_path_coad <- "intogen/IntOGen-DriverGenes_COAD.tsv"
+
+counts_data_coad <- read.table(path_counts_coad, header = TRUE, 
+                          sep = ",", 
+                          fill = TRUE, 
+                          check.names = FALSE, 
+                          na.strings = "--",
+                          row.names = 1)
+
+clinical_data_coad <- read.table(path_clinical_coad, header = TRUE, 
+                          sep = ",", 
+                          fill = TRUE, 
+                          check.names = FALSE, 
+                          na.strings = "--")
+
+intogen_data_coad <- read.table(intogen_path_coad, header = TRUE, 
+                                sep = "\t", 
+                                fill = TRUE, 
+                                check.names = FALSE, 
+                                na.strings = "--", 
+                                quote = "\"",
+                                stringsAsFactors = FALSE)
+
+
+clinical_data_coad <- clinical_data_coad %>%
+  mutate(
+    ajcc_stage = case_when(
+      grepl("^Stage I([A-C])?$", ajcc_stage)   ~ "Stage_I",
+      grepl("^Stage II([A-C])?$", ajcc_stage)  ~ "Stage_II",
+      grepl("^Stage III([A-C])?$", ajcc_stage) ~ "Stage_III",
+      grepl("^Stage IV([A-C])?$", ajcc_stage)  ~ "Stage_IV",
+      TRUE ~ ajcc_stage
+    )
+  )
+
+path_counts_luad <- "data/count_data_luad.csv"
+path_clinical_luad <- "data/clinical_data_luad.csv"
+intogen_path_luad <- "intogen/IntOGen-DriverGenes_LUAD.tsv"
+
+counts_data_luad <- read.table(path_counts_luad, header = TRUE, 
+                          sep = ",", 
+                          fill = TRUE, 
+                          check.names = FALSE, 
+                          na.strings = "--",
+                          row.names = 1)
+
+clinical_data_luad <- read.table(path_clinical_luad, header = TRUE, 
+                          sep = ",", 
+                          fill = TRUE, 
+                          check.names = FALSE, 
+                          na.strings = "--")
+
+intogen_data_luad <- read.table(intogen_path_luad, header = TRUE, 
+                                sep = "\t", 
+                                fill = TRUE, 
+                                check.names = FALSE, 
+                                na.strings = "--", 
+                                quote = "\"",
+                                stringsAsFactors = FALSE)
+
+
+clinical_data_luad <- clinical_data_luad %>%
+  mutate(
+    ajcc_stage = case_when(
+      grepl("^Stage I([A-C])?$", ajcc_stage)   ~ "Stage_I",
+      grepl("^Stage II([A-C])?$", ajcc_stage)  ~ "Stage_II",
+      grepl("^Stage III([A-C])?$", ajcc_stage) ~ "Stage_III",
+      grepl("^Stage IV([A-C])?$", ajcc_stage)  ~ "Stage_IV",
+      TRUE ~ ajcc_stage
+    )
+  )
+
+path_counts_brca <- "data/count_data_brca.csv"
+path_clinical_brca <- "data/clinical_data_brca.csv"
+intogen_path_brca <- "intogen/IntOGen-DriverGenes_BRCA.tsv"
+
+counts_data_brca <- read.table(path_counts_brca, header = TRUE, 
+                          sep = ",", 
+                          fill = TRUE, 
+                          check.names = FALSE, 
+                          na.strings = "--",
+                          row.names = 1)
+
+clinical_data_brca <- read.table(path_clinical_brca, header = TRUE, 
+                          sep = ",", 
+                          fill = TRUE, 
+                          check.names = FALSE, 
+                          na.strings = "--")
+
+intogen_data_brca <- read.table(intogen_path_brca, header = TRUE, 
+                                sep = "\t", 
+                                fill = TRUE, 
+                                check.names = FALSE, 
+                                na.strings = "--", 
+                                quote = "\"",
+                                stringsAsFactors = FALSE)
+
+
+clinical_data_brca <- clinical_data_brca %>%
+  mutate(
+    ajcc_stage = case_when(
+      grepl("^Stage I([A-C])?$", ajcc_stage)   ~ "Stage_I",
+      grepl("^Stage II([A-C])?$", ajcc_stage)  ~ "Stage_II",
+      grepl("^Stage III([A-C])?$", ajcc_stage) ~ "Stage_III",
+      grepl("^Stage IV([A-C])?$", ajcc_stage)  ~ "Stage_IV",
+      TRUE ~ ajcc_stage
+    )
+  )
+table(clinical_data_coad$ajcc_stage)
+table(clinical_data_luad$ajcc_stage)
+table(clinical_data_brca$ajcc_stage)
+```
+
+filted data
+```{r}
+clinical_data_coad <- clinical_data_coad[clinical_data_coad$ajcc_stage != "'--", ]
+clinical_data_coad <- clinical_data_coad[clinical_data_coad$ajcc_stage != "Stage X", ]
+clinical_data_coad <- clinical_data_coad[clinical_data_coad$ajcc_system_edition != "'--", ]
+
+clinical_data_luad <- clinical_data_luad[clinical_data_luad$ajcc_stage != "'--", ]
+clinical_data_luad <- clinical_data_luad[clinical_data_luad$ajcc_stage != "Stage X", ]
+clinical_data_luad <- clinical_data_luad[clinical_data_luad$ajcc_system_edition != "'--", ]
+
+clinical_data_brca <- clinical_data_brca[clinical_data_brca$ajcc_stage != "'--", ]
+clinical_data_brca <- clinical_data_brca[clinical_data_brca$ajcc_stage != "Stage X", ]
+clinical_data_brca <- clinical_data_brca[clinical_data_brca$ajcc_system_edition != "'--", ]
+
+###############################################################################################
+
+common_samples_coad <- intersect(colnames(counts_data_coad), clinical_data_coad$file_name)
+counts_filtered_coad <- counts_data_coad[, common_samples_coad, drop = FALSE]
+clinical_filtered_coad <- clinical_data_coad[clinical_data_coad$file_name %in% common_samples_coad, ]
+clinical_filtered_coad <- clinical_filtered_coad[match(colnames(counts_filtered_coad), clinical_filtered_coad$file_name), ]
+group_filtered_coad <- factor(clinical_filtered_coad$ajcc_stage)
+stopifnot(ncol(counts_filtered_coad) == nrow(clinical_filtered_coad))
+stopifnot(all(colnames(counts_filtered_coad) == clinical_filtered_coad$file_name))
+
+common_samples_luad <- intersect(colnames(counts_data_luad), clinical_data_luad$file_name)
+counts_filtered_luad <- counts_data_luad[, common_samples_luad, drop = FALSE]
+clinical_filtered_luad <- clinical_data_luad[clinical_data_luad$file_name %in% common_samples_luad, ]
+clinical_filtered_luad <- clinical_filtered_luad[match(colnames(counts_filtered_luad), clinical_filtered_luad$file_name), ]
+group_filtered_luad <- factor(clinical_filtered_luad$ajcc_stage)
+stopifnot(ncol(counts_filtered_luad) == nrow(clinical_filtered_luad))
+stopifnot(all(colnames(counts_filtered_luad) == clinical_filtered_luad$file_name))
+
+common_samples_brca <- intersect(colnames(counts_data_brca), clinical_data_brca$file_name)
+counts_filtered_brca <- counts_data_brca[, common_samples_brca, drop = FALSE]
+clinical_filtered_brca <- clinical_data_brca[clinical_data_brca$file_name %in% common_samples_brca, ]
+clinical_filtered_brca <- clinical_filtered_brca[match(colnames(counts_filtered_brca), clinical_filtered_brca$file_name), ]
+group_filtered_brca <- factor(clinical_filtered_brca$ajcc_stage)
+stopifnot(ncol(counts_filtered_brca) == nrow(clinical_filtered_brca))
+stopifnot(all(colnames(counts_filtered_brca) == clinical_filtered_brca$file_name))
+
+# Explore stages counts
+table(clinical_filtered_coad$ajcc_stage)
+table(clinical_filtered_luad$ajcc_stage)
+table(clinical_filtered_brca$ajcc_stage)
+```
+
+get DGElists
+```{r}
+# Crear objetos DGEList
+
+dge_coad <- DGEList(counts = counts_filtered_coad, group = group_filtered_coad)
+keep <- filterByExpr(dge_coad)
+dge_coad <- dge_coad[keep, , keep.lib.sizes = FALSE]
+dge_coad <- calcNormFactors(dge_coad)
+dge_coad <- estimateDisp(dge_coad)
+
+dge_luad <- DGEList(counts = counts_filtered_luad, group = group_filtered_luad)
+keep <- filterByExpr(dge_luad)
+dge_luad <- dge_luad[keep, , keep.lib.sizes = FALSE]
+dge_luad <- calcNormFactors(dge_luad)
+dge_luad <- estimateDisp(dge_luad)
+
+dge_brca <- DGEList(counts = counts_filtered_brca, group = group_filtered_brca)
+keep <- filterByExpr(dge_brca)
+dge_brca <- dge_brca[keep, , keep.lib.sizes = FALSE]
+dge_brca <- calcNormFactors(dge_brca)
+dge_brca <- estimateDisp(dge_brca)
+```
+
+------------------------------------data of all stages stage IV vs stage I
+get plots and tables of stage IV vs stage I
+```{r}
+et_coad <- exactTest(dge_coad, pair=c("Stage_IV","Stage_I"))
+et_luad <- exactTest(dge_luad, pair=c("Stage_IV","Stage_I"))
+et_brca <- exactTest(dge_brca, pair=c("Stage_IV","Stage_I"))
+
+table_coad <- get_plot_stages(et_coad$table, "COAD", "stage IV - stage I")
+table_luad <- get_plot_stages(et_luad$table, "LUAD", "stage IV - stage I")
+table_brca <- get_plot_stages(et_brca$table, "BRCA", "stage IV - stage I")
+
+export_table(table_coad, "coad_stage_IV_stage_I")
+export_table(table_luad, "luad_stage_IV_stage_I")
+export_table(table_brca, "brca_stage_IV_stage_I")
+```
+
+Venn diagram of stage IV vs stage I
+```{r}
+plot_venn_diagram(table_coad, table_luad, table_brca, direction = "All")   # Diagrama general
+plot_venn_diagram(table_coad, table_luad, table_brca, direction = "Up")    # Solo upregulated
+plot_venn_diagram(table_coad, table_luad, table_brca, direction = "Down")  # Solo downregulated
+```
+
+pca plot stages
+```{r}
+plot_pca(dge_coad, rownames(table_coad), "coad", "DE miRNAs Stage I - stage IV (COAD)", "stage_IV_vs_I")
+plot_pca(dge_luad, rownames(table_luad), "luad", "DE miRNAs Stage I - stage IV (LUAD)", "stage_IV_vs_I")
+plot_pca(dge_brca, rownames(table_brca), "brca", "DE miRNAs Stage I - stage IV (BRCA)", "stage_IV_vs_I")
+```
+
+10% DE miRNAs for heatmap
+```{r}
+top_coad <- table_coad %>%
+            arrange(desc(abs(logFC))) %>%
+            slice_head(n = ceiling(nrow(table_coad) * 0.10))
+
+top_coad <- table_coad %>% arrange(desc(logFC))
+
+top_luad <- table_luad %>%
+            arrange(desc(abs(logFC))) %>%
+            slice_head(n = ceiling(nrow(table_luad) * 0.10))
+
+top_luad <- top_luad %>% arrange(desc(logFC))
+
+top_brca <- table_brca %>%
+            arrange(desc(abs(logFC))) %>%
+            slice_head(n = ceiling(nrow(table_brca) * 0.10))
+
+top_brca <- top_brca %>% arrange(desc(logFC))
+```
+
+heatmap plot stages
+```{r}
+plot_heatmap(dge_coad, rownames(top_coad), "coad", "10% DE miRNAs adenocarcinoma colorrectal", TRUE, 1800, 1000)
+plot_heatmap(dge_luad, rownames(top_luad), "luad", "10% DE miRNAs cáncer pulmonar", TRUE, 1800, 1000)
+plot_heatmap(dge_brca, rownames(top_brca), "brca", "10% DE miRNAs cáncer de mama",TRUE, 1800, 1000)
+```
+
+------------------------------------reduce data of all stages stage IV vs stage I
+reduce data
+```{r}
+res <- reduce(clinical_filtered_coad, counts_filtered_coad, 60)
+clinical_filtered_coad_balanced <- res$clinical
+counts_filtered_coad_balanced   <- res$counts
+group_filtered_coad_balanced    <- res$group
+
+res <- reduce(clinical_filtered_luad, counts_filtered_luad, 24)
+clinical_filtered_luad_balanced <- res$clinical
+counts_filtered_luad_balanced   <- res$counts
+group_filtered_luad_balanced    <- res$group
+
+res <- reduce(clinical_filtered_brca, counts_filtered_brca, 17)
+clinical_filtered_brca_balanced <- res$clinical
+counts_filtered_brca_balanced   <- res$counts
+group_filtered_brca_balanced    <- res$group
+
+# Explore stages counts
+table(clinical_filtered_coad_balanced$ajcc_stage)
+table(clinical_filtered_luad_balanced$ajcc_stage)
+table(clinical_filtered_brca_balanced$ajcc_stage)
+```
+
+get DGElists balanced stages
+```{r}
+# Crear objetos DGEList
+
+dge_coad <- DGEList(counts = counts_filtered_coad_balanced, group = group_filtered_coad_balanced)
+keep <- filterByExpr(dge_coad)
+dge_coad <- dge_coad[keep, , keep.lib.sizes = FALSE]
+dge_coad <- calcNormFactors(dge_coad)
+dge_coad <- estimateDisp(dge_coad)
+
+dge_luad <- DGEList(counts = counts_filtered_luad_balanced, group = group_filtered_luad_balanced)
+keep <- filterByExpr(dge_luad)
+dge_luad <- dge_luad[keep, , keep.lib.sizes = FALSE]
+dge_luad <- calcNormFactors(dge_luad)
+dge_luad <- estimateDisp(dge_luad)
+
+dge_brca <- DGEList(counts = counts_filtered_brca_balanced, group = group_filtered_brca_balanced)
+keep <- filterByExpr(dge_brca)
+dge_brca <- dge_brca[keep, , keep.lib.sizes = FALSE]
+dge_brca <- calcNormFactors(dge_brca)
+dge_brca <- estimateDisp(dge_brca)
+```
+
+get plots and tables of stage IV vs stage I
+```{r}
+et_coad_balanced <- exactTest(dge_coad, pair=c("Stage_IV","Stage_I"))
+et_luad_balanced <- exactTest(dge_luad, pair=c("Stage_IV","Stage_I"))
+et_brca_balanced <- exactTest(dge_brca, pair=c("Stage_IV","Stage_I"))
+
+table_coad_balanced <- get_plot_stages(et_coad_balanced$table, "COAD balanceado", "stage IV - stage I")
+table_luad_balanced <- get_plot_stages(et_luad_balanced$table, "LUAD balanceado", "stage IV - stage I")
+table_brca_balanced <- get_plot_stages(et_brca_balanced$table, "BRCA balanceado", "stage IV - stage I")
+
+table_coad_combined <- get_plot_stages_combined(et_coad$table, et_coad_balanced$table, "COAD", "stage IV - stage I")
+table_luad_combined <- get_plot_stages_combined(et_luad$table, et_luad_balanced$table, "LUAD", "stage IV - stage I")
+table_brca_combined <- get_plot_stages_combined(et_brca$table, et_brca_balanced$table, "BRCA", "stage IV - stage I")
+
+export_table(table_coad_balanced, "coad_balanced_stage_IV_stage_I")
+export_table(table_luad_balanced, "luad_balanced_stage_IV_stage_I")
+export_table(table_brca_balanced, "brca_balanced_stage_IV_stage_I")
+```
+
+```{r}
+number_mirnas <- data.frame(
+  categoria = c("COAD", "LUAD", "BRCA"),
+  original = c(
+    et_coad$table %>% summarize(n()) %>% pull(),
+    et_luad$table %>% summarize(n()) %>% pull(),
+    et_brca$table %>% summarize(n()) %>% pull()
+  ),
+  balanceado = c(
+    et_coad_balanced$table %>% summarize(n()) %>% pull(),
+    et_luad_balanced$table %>% summarize(n()) %>% pull(),
+    et_brca_balanced$table %>% summarize(n()) %>% pull()
+  )
+)
+number_mirnas
+```
+
+Venn diagram of stage IV vs stage I Balanced
+```{r}
+venn_data <- list(
+  COAD = rownames(table_coad_balanced),
+  LUAD = rownames(table_luad_balanced),
+  BRCA = rownames(table_brca_balanced)
+)
+
+png(filename = paste0("results/Venn_diagram_stages_balanced.png"), width = 800, height = 600)
+ggVennDiagram(venn_data, label_alpha = 0, label = "count") +
+  ggplot2::scale_fill_gradient(low = "white", high = "skyblue") +
+  ggplot2::labs(title = "Venn diagram de DE miRNAs en estadios por tejido (Datos balanceados)") +
+  ggplot2::theme(text = element_text(size = 14))
+dev.off()
+```
+
+Venn diagram of stage IV vs stage I Balanced (UP)
+```{r}
+venn_data <- list(
+  COAD = rownames(table_coad_balanced %>% filter(direction == "Up")),
+  LUAD = rownames(table_luad_balanced %>% filter(direction == "Up")),
+  BRCA = rownames(table_brca_balanced %>% filter(direction == "Up"))
+)
+
+png(filename = paste0("results/Venn_diagram_stages_balanced_UP.png"), width = 800, height = 600)
+ggVennDiagram(venn_data, label_alpha = 0, label = "count") +
+  ggplot2::scale_fill_gradient(low = "white", high = "red") +
+  ggplot2::labs(title = "Venn diagram de Up DE miRNAs en estadios por tejido (Datos balanceados)") +
+  ggplot2::theme(text = element_text(size = 14))
+dev.off()
+```
+
+Venn diagram of stage IV vs stage I Balanced (DOWN)
+```{r}
+venn_data <- list(
+  COAD = rownames(table_coad_balanced %>% filter(direction == "Down")),
+  LUAD = rownames(table_luad_balanced %>% filter(direction == "Down")),
+  BRCA = rownames(table_brca_balanced %>% filter(direction == "Down"))
+)
+
+png(filename = paste0("results/Venn_diagram_stages_balanced_DOWN.png"), width = 800, height = 600)
+ggVennDiagram(venn_data, label_alpha = 0, label = "count") +
+  ggplot2::scale_fill_gradient(low = "white", high = "green") +
+  ggplot2::labs(title = "Venn diagram de Down DE miRNAs en estadios por tejido (Datos balanceados)") +
+  ggplot2::theme(text = element_text(size = 14))
+dev.off()
+```
+
+pca plot stages
+```{r}
+plot_pca(dge_coad, rownames(table_coad_balanced), "coad", "DE miRNAs Stage I - stage IV (COAD) (Datos Balanceados)", "stage_IV_vs_I")
+plot_pca(dge_luad, rownames(table_luad_balanced), "luad", "DE miRNAs Stage I - stage IV (LUAD) (Datos Balanceados)", "stage_IV_vs_I")
+plot_pca(dge_brca, rownames(table_brca_balanced), "brca", "DE miRNAs Stage I - stage IV (BRCA) (Datos Balanceados)", "stage_IV_vs_I")
+```
+
+10% DE miRNAs para heatmap
+```{r}
+top_coad_balanced <- table_coad_balanced %>%
+                    arrange(desc(abs(logFC))) %>%
+                    slice_head(n = ceiling(nrow(table_coad_balanced) * 0.10))
+
+top_coad_balanced <- top_coad_balanced %>% arrange(desc(logFC))
+
+top_luad_balanced <- table_luad_balanced %>%
+                    arrange(desc(abs(logFC))) %>%
+                    slice_head(n = ceiling(nrow(table_luad_balanced) * 0.10))
+
+top_luad_balanced <- top_luad_balanced %>% arrange(desc(logFC))
+
+top_brca_balanced <- table_brca_balanced %>%
+                    arrange(desc(abs(logFC))) %>%
+                    slice_head(n = ceiling(nrow(table_brca_balanced) * 0.10))
+
+top_brca_balanced <- top_brca_balanced %>% arrange(desc(logFC))
+```
+
+heatmap plot stages
+```{r}
+plot_heatmap(dge_coad, rownames(top_coad_balanced), "coad_balanced", "10% DE miRNAs adenocarcinoma colorrectal (Balanced)", TRUE, 1800, 1000)
+plot_heatmap(dge_luad, rownames(top_luad_balanced), "luad_balanced", "10% DE miRNAs cáncer pulmonar (Balanced)", TRUE, 1800, 1000)
+plot_heatmap(dge_brca, rownames(top_brca_balanced), "brca_balanced", "10% DE miRNAs cáncer de mama (Balanced)",TRUE, 1800, 1000)
+```
+
+------------------------------------data of all stages stage III vs stage I
+get plots and tables of stage III vs stage I
+```{r}
+et_coad_2 <- exactTest(dge_coad, pair=c("Stage_III","Stage_I"))
+et_luad_2 <- exactTest(dge_luad, pair=c("Stage_III","Stage_I"))
+et_brca_2 <- exactTest(dge_brca, pair=c("Stage_III","Stage_I"))
+
+table_coad_2 <- get_plot_stages(et_coad_2$table, "COAD", "stage III - stage I")
+table_luad_2 <- get_plot_stages(et_luad_2$table, "LUAD", "stage III - stage I")
+table_brca_2 <- get_plot_stages(et_brca_2$table, "BRCA", "stage III - stage I")
+
+export_table(table_coad_2, "coad_stage_III_stage_I")
+export_table(table_luad_2, "luad_stage_III_stage_I")
+export_table(table_brca_2, "brca_stage_III_stage_I")
+```
+
+Venn diagram of stage III vs stage I
+```{r}
+venn_data <- list(
+  COAD = rownames(table_coad_2),
+  LUAD = rownames(table_luad_2),
+  BRCA = rownames(table_brca_2)
+)
+
+png(filename = paste0("results/Venn_diagram_stages_2.png"), width = 800, height = 600)
+ggVennDiagram(venn_data, label_alpha = 0, label = "count") +
+  ggplot2::scale_fill_gradient(low = "white", high = "skyblue") +
+  ggplot2::labs(title = "Venn diagram de DE miRNAs en estadios por tejido") +
+  ggplot2::theme(text = element_text(size = 14))
+dev.off()
+```
+
+Venn diagram of stage III vs stage I (UP)
+```{r}
+venn_data <- list(
+  COAD = rownames(table_coad_2 %>% filter(direction == "Up")),
+  LUAD = rownames(table_luad_2 %>% filter(direction == "Up")),
+  BRCA = rownames(table_brca_2 %>% filter(direction == "Up"))
+)
+
+png(filename = paste0("results/Venn_diagram_stages_2_UP.png"), width = 800, height = 600)
+ggVennDiagram(venn_data, label_alpha = 0, label = "count") +
+  ggplot2::scale_fill_gradient(low = "white", high = "red") +
+  ggplot2::labs(title = "Venn diagram de Up DE miRNAs en estadios por tejido") +
+  ggplot2::theme(text = element_text(size = 14))
+dev.off()
+```
+
+Venn diagram of stage III vs stage I (DOWN)
+```{r}
+venn_data <- list(
+  COAD = rownames(table_coad_2 %>% filter(direction == "Down")),
+  LUAD = rownames(table_luad_2 %>% filter(direction == "Down")),
+  BRCA = rownames(table_brca_2 %>% filter(direction == "Down"))
+)
+
+png(filename = paste0("results/Venn_diagram_stages_2_DOWN.png"), width = 800, height = 600)
+ggVennDiagram(venn_data, label_alpha = 0, label = "count") +
+  ggplot2::scale_fill_gradient(low = "white", high = "green") +
+  ggplot2::labs(title = "Venn diagram de Down DE miRNAs en estadios por tejido") +
+  ggplot2::theme(text = element_text(size = 14))
+dev.off()
+```
+
+pca plot stages
+```{r}
+plot_pca(dge_coad, rownames(table_coad_2), "coad", "DE miRNAs Stage I - stage III (COAD)", "stage_III_vs_I")
+plot_pca(dge_luad, rownames(table_luad_2), "luad", "DE miRNAs Stage I - stage III (LUAD)", "stage_III_vs_I")
+plot_pca(dge_brca, rownames(table_brca_2), "brca", "DE miRNAs Stage I - stage III (BRCA)", "stage_III_vs_I")
+```
+
+10% DE miRNAs for heatmap
+```{r}
+top_coad_2 <- table_coad_2 %>%
+            arrange(desc(abs(logFC))) %>%
+            slice_head(n = ceiling(nrow(table_coad_2) * 0.10))
+
+top_coad_2 <- table_coad_2 %>% arrange(desc(logFC))
+
+top_luad_2 <- table_luad_2 %>%
+            arrange(desc(abs(logFC))) %>%
+            slice_head(n = ceiling(nrow(table_luad_2) * 0.10))
+
+top_luad_2 <- top_luad_2 %>% arrange(desc(logFC))
+
+top_brca_2 <- table_brca_2 %>%
+            arrange(desc(abs(logFC))) %>%
+            slice_head(n = ceiling(nrow(table_brca_2) * 0.10))
+
+top_brca_2 <- top_brca_2 %>% arrange(desc(logFC))
+```
+
+heatmap plot stages
+```{r}
+plot_heatmap(dge_coad, rownames(top_coad_2), "coad_2", "10% DE miRNAs adenocarcinoma colorrectal", "III", 1800, 1000)
+plot_heatmap(dge_luad, rownames(top_luad_2), "luad_2", "10% DE miRNAs cáncer pulmonar", "III", 1800, 1000)
+plot_heatmap(dge_brca, rownames(top_brca_2), "brca_2", "10% DE miRNAs cáncer de mama","III", 1800, 1000)
+```
+
+------------------------------------reduce data of all stages stage III vs stage I
+reduce data
+```{r}
+res <- reduce(clinical_filtered_coad, counts_filtered_coad, 70)
+clinical_filtered_coad_balanced <- res$clinical
+counts_filtered_coad_balanced   <- res$counts
+group_filtered_coad_balanced    <- res$group
+
+res <- reduce(clinical_filtered_luad, counts_filtered_luad, 80)
+clinical_filtered_luad_balanced <- res$clinical
+counts_filtered_luad_balanced   <- res$counts
+group_filtered_luad_balanced    <- res$group
+
+res <- reduce(clinical_filtered_brca, counts_filtered_brca, 180)
+clinical_filtered_brca_balanced <- res$clinical
+counts_filtered_brca_balanced   <- res$counts
+group_filtered_brca_balanced    <- res$group
+
+# Explore stages counts
+table(clinical_filtered_coad_balanced$ajcc_stage)
+table(clinical_filtered_luad_balanced$ajcc_stage)
+table(clinical_filtered_brca_balanced$ajcc_stage)
+```
+
+get DGElists balanced stages
+```{r}
+# Crear objetos DGEList
+
+dge_coad <- DGEList(counts = counts_filtered_coad_balanced, group = group_filtered_coad_balanced)
+keep <- filterByExpr(dge_coad)
+dge_coad <- dge_coad[keep, , keep.lib.sizes = FALSE]
+dge_coad <- calcNormFactors(dge_coad)
+dge_coad <- estimateDisp(dge_coad)
+
+dge_luad <- DGEList(counts = counts_filtered_luad_balanced, group = group_filtered_luad_balanced)
+keep <- filterByExpr(dge_luad)
+dge_luad <- dge_luad[keep, , keep.lib.sizes = FALSE]
+dge_luad <- calcNormFactors(dge_luad)
+dge_luad <- estimateDisp(dge_luad)
+
+dge_brca <- DGEList(counts = counts_filtered_brca_balanced, group = group_filtered_brca_balanced)
+keep <- filterByExpr(dge_brca)
+dge_brca <- dge_brca[keep, , keep.lib.sizes = FALSE]
+dge_brca <- calcNormFactors(dge_brca)
+dge_brca <- estimateDisp(dge_brca)
+```
+
+get plots and tables of stage III vs stage I
+```{r}
+et_coad_balanced_2 <- exactTest(dge_coad, pair=c("Stage_III","Stage_I"))
+et_luad_balanced_2 <- exactTest(dge_luad, pair=c("Stage_III","Stage_I"))
+et_brca_balanced_2 <- exactTest(dge_brca, pair=c("Stage_III","Stage_I"))
+
+table_coad_balanced_2 <- get_plot_stages(et_coad_balanced_2$table, "COAD balanceado", "stage III - stage I")
+table_luad_balanced_2 <- get_plot_stages(et_luad_balanced_2$table, "LUAD balanceado", "stage III - stage I")
+table_brca_balanced_2 <- get_plot_stages(et_brca_balanced_2$table, "BRCA balanceado", "stage III - stage I")
+
+table_coad_combined_2 <- get_plot_stages_combined(et_coad_2$table, et_coad_balanced_2$table, "COAD", "stage III - stage I")
+table_luad_combined_2 <- get_plot_stages_combined(et_luad_2$table, et_luad_balanced_2$table, "LUAD", "stage III - stage I")
+table_brca_combined_2 <- get_plot_stages_combined(et_brca_2$table, et_brca_balanced_2$table, "BRCA", "stage III - stage I")
+
+export_table(table_coad_balanced_2, "coad_balanced_stage_III_stage_I")
+export_table(table_luad_balanced_2, "luad_balanced_stage_III_stage_I")
+export_table(table_brca_balanced_2, "brca_balanced_stage_III_stage_I")
+```
+
+Venn diagram of stage III vs stage I Balanced
+```{r}
+venn_data <- list(
+  COAD = rownames(table_coad_balanced_2),
+  LUAD = rownames(table_luad_balanced_2),
+  BRCA = rownames(table_brca_balanced_2)
+)
+
+png(filename = paste0("results/Venn_diagram_stages_balanced_2.png"), width = 800, height = 600)
+ggVennDiagram(venn_data, label_alpha = 0, label = "count") +
+  ggplot2::scale_fill_gradient(low = "white", high = "skyblue") +
+  ggplot2::labs(title = "Venn diagram de DE miRNAs en estadios por tejido (Datos balanceados)") +
+  ggplot2::theme(text = element_text(size = 14))
+dev.off()
+```
+
+Venn diagram of stage III vs stage I Balanced (UP)
+```{r}
+venn_data <- list(
+  COAD = rownames(table_coad_balanced_2 %>% filter(direction == "Up")),
+  LUAD = rownames(table_luad_balanced_2 %>% filter(direction == "Up")),
+  BRCA = rownames(table_brca_balanced_2 %>% filter(direction == "Up"))
+)
+
+png(filename = paste0("results/Venn_diagram_stages_balanced_2_UP.png"), width = 800, height = 600)
+ggVennDiagram(venn_data, label_alpha = 0, label = "count") +
+  ggplot2::scale_fill_gradient(low = "white", high = "red") +
+  ggplot2::labs(title = "Venn diagram de Up DE miRNAs en estadios por tejido (Datos balanceados)") +
+  ggplot2::theme(text = element_text(size = 14))
+dev.off()
+```
+
+Venn diagram of stage III vs stage I Balanced (DOWN)
+```{r}
+venn_data <- list(
+  COAD = rownames(table_coad_balanced_2 %>% filter(direction == "Down")),
+  LUAD = rownames(table_luad_balanced_2 %>% filter(direction == "Down")),
+  BRCA = rownames(table_brca_balanced_2 %>% filter(direction == "Down"))
+)
+
+png(filename = paste0("results/Venn_diagram_stages_balanced_2_DOWN.png"), width = 800, height = 600)
+ggVennDiagram(venn_data, label_alpha = 0, label = "count") +
+  ggplot2::scale_fill_gradient(low = "white", high = "green") +
+  ggplot2::labs(title = "Venn diagram de Down DE miRNAs en estadios por tejido (Datos balanceados)") +
+  ggplot2::theme(text = element_text(size = 14))
+dev.off()
+```
+
+pca plot stages
+```{r}
+plot_pca(dge_coad, rownames(table_coad_balanced_2), "coad", "DE miRNAs Stage I - stage III (COAD) (Datos Balanceados)", "stage_III_vs_I")
+plot_pca(dge_luad, rownames(table_luad_balanced_2), "luad", "DE miRNAs Stage I - stage III (LUAD) (Datos Balanceados)", "stage_III_vs_I")
+plot_pca(dge_brca, rownames(table_brca_balanced_2), "brca", "DE miRNAs Stage I - stage III (BRCA) (Datos Balanceados)", "stage_III_vs_I")
+```
+
+10% DE miRNAs para heatmap
+```{r}
+top_coad_balanced_2 <- table_coad_balanced_2 %>%
+                    arrange(desc(abs(logFC))) %>%
+                    slice_head(n = ceiling(nrow(table_coad_balanced_2) * 0.10))
+
+top_coad_balanced_2 <- top_coad_balanced_2 %>% arrange(desc(logFC))
+
+top_luad_balanced_2 <- table_luad_balanced_2 %>%
+                    arrange(desc(abs(logFC))) %>%
+                    slice_head(n = ceiling(nrow(table_luad_balanced_2) * 0.10))
+
+top_luad_balanced_2 <- top_luad_balanced_2 %>% arrange(desc(logFC))
+
+top_brca_balanced_2 <- table_brca_balanced_2 %>%
+                    arrange(desc(abs(logFC))) %>%
+                    slice_head(n = ceiling(nrow(table_brca_balanced_2) * 0.10))
+
+top_brca_balanced_2 <- top_brca_balanced_2 %>% arrange(desc(logFC))
+```
+
+heatmap plot stages
+```{r}
+plot_heatmap(dge_coad, rownames(top_coad_balanced_2), "coad_balanced_2", "10% DE miRNAs adenocarcinoma colorrectal (Balanced)", "III", 1800, 1000)
+plot_heatmap(dge_luad, rownames(top_luad_balanced_2), "luad_balanced_2", "10% DE miRNAs cáncer pulmonar (Balanced)", "III", 1800, 1000)
+plot_heatmap(dge_brca, rownames(top_brca_balanced_2), "brca_balanced_2", "10% DE miRNAs cáncer de mama (Balanced)","III", 1800, 1000)
+```
+
+------------------------------------load all data
+```{r}
+path_counts_all <- "data/counts_data.csv"
+path_clinical_all <- "data/clinical_data.csv"
+intogen_path_coad <- "intogen/IntOGen-DriverGenes_COAD.tsv"
+intogen_path_luad <- "intogen/IntOGen-DriverGenes_LUAD.tsv"
+intogen_path_brca <- "intogen/IntOGen-DriverGenes_BRCA.tsv"
+
+counts_data_all <- read.table(path_counts_all, header = TRUE, 
+                          sep = ",", 
+                          fill = TRUE, 
+                          check.names = FALSE, 
+                          na.strings = "--",
+                          row.names = 1)
+
+clinical_data_all <- read.table(path_clinical_all, header = TRUE, 
+                          sep = ",", 
+                          fill = TRUE, 
+                          check.names = FALSE, 
+                          na.strings = "--")
+
+intogen_data_coad <- read.table(intogen_path_coad, header = TRUE, 
+                                sep = "\t", 
+                                fill = TRUE, 
+                                check.names = FALSE, 
+                                na.strings = "--", 
+                                quote = "\"",
+                                stringsAsFactors = FALSE)
+
+intogen_data_luad <- read.table(intogen_path_luad, header = TRUE, 
+                                sep = "\t", 
+                                fill = TRUE, 
+                                check.names = FALSE, 
+                                na.strings = "--", 
+                                quote = "\"",
+                                stringsAsFactors = FALSE)
+
+intogen_data_brca <- read.table(intogen_path_brca, header = TRUE, 
+                                sep = "\t", 
+                                fill = TRUE, 
+                                check.names = FALSE, 
+                                na.strings = "--", 
+                                quote = "\"",
+                                stringsAsFactors = FALSE)
+
+
+clinical_data_all <- clinical_data_all %>%
+  mutate(
+    ajcc_stage = case_when(
+      grepl("^Stage I([A-C])?$", ajcc_stage)   ~ "Stage_I",
+      grepl("^Stage II([A-C])?$", ajcc_stage)  ~ "Stage_II",
+      grepl("^Stage III([A-C])?$", ajcc_stage) ~ "Stage_III",
+      grepl("^Stage IV([A-C])?$", ajcc_stage)  ~ "Stage_IV",
+      TRUE ~ ajcc_stage
+    )
+  ) %>%
+  mutate(
+    project_id = case_when(
+      grepl("^TCGA-COAD$", project_id) ~ "TCGA_COAD",
+      grepl("^TCGA-LUAD$", project_id) ~ "TCGA_LUAD",
+      grepl("^TCGA-BRCA$", project_id) ~ "TCGA_BRCA",
+      TRUE ~ project_id
+    )
+  )
+```
+
+fited all data
+```{r}
+clinical_data_all <- clinical_data_all[clinical_data_all$ajcc_stage != "'--", ]
+clinical_data_all <- clinical_data_all[clinical_data_all$ajcc_stage != "Stage X", ]
+clinical_data_all <- clinical_data_all[clinical_data_all$ajcc_system_edition != "'--", ]
+
+###############################################################################################
+
+common_samples_all <- intersect(colnames(counts_data_all), clinical_data_all$file_name)
+counts_filtered_all <- counts_data_all[, common_samples_all, drop = FALSE]
+clinical_filtered_all <- clinical_data_all[clinical_data_all$file_name %in% common_samples_all, ]
+clinical_filtered_all <- clinical_filtered_all[match(colnames(counts_filtered_all), clinical_filtered_all$file_name), ]
+group_filtered_all <- factor(clinical_filtered_all$project_id)
+stopifnot(ncol(counts_filtered_all) == nrow(clinical_filtered_all))
+stopifnot(all(colnames(counts_filtered_all) == clinical_filtered_all$file_name))
+
+# Explore projects counts
+table(clinical_filtered_all$project_id)
+```
+
+all data´s get DGElist
+```{r}
+dge_all <- DGEList(counts = counts_filtered_all, group = group_filtered_all)
+keep <- filterByExpr(dge_all)
+dge_all <- dge_all[keep, , keep.lib.sizes = FALSE]
+dge_all <- calcNormFactors(dge_all)
+```
+
+compare data prob & adj.P
+```{r}
+table_all_mirnas <- get_plotbar("TCGA_COAD", "TCGA_LUAD", "TCGA_BRCA",c("TCGA_COAD", "TCGA_LUAD", "TCGA_BRCA"),dge_all, "Datos originales", "DATA_ORIGINAL_ALL")
+```
+
+plots and tables of all data
+```{r}
+table_coad_all <- get_plots("TCGA_COAD",c("TCGA_COAD", "TCGA_LUAD", "TCGA_BRCA"),dge_all, "Datos originales")
+table_luad_all <- get_plots("TCGA_LUAD",c("TCGA_COAD", "TCGA_LUAD", "TCGA_BRCA"),dge_all, "Datos originales")
+table_brca_all <- get_plots("TCGA_BRCA",c("TCGA_COAD", "TCGA_LUAD", "TCGA_BRCA"),dge_all, "Datos originales")
+
+export_table(table_coad_all, "coad_projects")
+export_table(table_luad_all, "luad_projects")
+export_table(table_brca_all, "brca_projects")
+```
+
+Venn diagram of all data
+```{r}
+de_coad <- table_coad_all$miRNA
+de_luad <- table_luad_all$miRNA
+de_brca <- table_brca_all$miRNA
+
+intersect_all <- Reduce(intersect, list(de_coad, de_luad, de_brca))
+
+intersect_coad_luad <- intersect(de_coad, de_luad)
+intersect_coad_luad <- setdiff(intersect_coad_luad, de_brca)
+intersect_coad_brca <- intersect(de_coad, de_brca)
+intersect_coad_brca <- setdiff(intersect_coad_brca, de_luad)
+intersect_brca_luad <- intersect(de_brca, de_luad)
+intersect_brca_luad <- setdiff(intersect_brca_luad, de_coad)
+
+exclusive_coad <- setdiff(de_coad, union(de_luad, de_brca))
+exclusive_luad <- setdiff(de_luad, union(de_coad, de_brca))
+exclusive_brca <- setdiff(de_brca, union(de_coad, de_luad))
+
+venn_data <- list(
+  COAD = de_coad,
+  LUAD = de_luad,
+  BRCA = de_brca
+)
+
+png(filename = paste0("results/Venn_diagram.png"), width = 800, height = 600)
+ggVennDiagram(venn_data, label_alpha = 0, label = "count") +
+  ggplot2::scale_fill_gradient(low = "white", high = "skyblue") +
+  ggplot2::labs(title = "Venn diagram de DE miRNAs por tejido") +
+  ggplot2::theme(text = element_text(size = 14))
+dev.off()
+```
+
+Venn diagram of all data UP
+```{r}
+de_coad <- rownames(table_coad_all %>% filter(direction == "Up"))
+de_luad <- rownames(table_luad_all %>% filter(direction == "Up"))
+de_brca <- rownames(table_brca_all %>% filter(direction == "Up"))
+
+intersect_all <- Reduce(intersect, list(de_coad, de_luad, de_brca))
+
+intersect_coad_luad <- intersect(de_coad, de_luad)
+intersect_coad_luad <- setdiff(intersect_coad_luad, de_brca)
+intersect_coad_brca <- intersect(de_coad, de_brca)
+intersect_coad_brca <- setdiff(intersect_coad_brca, de_luad)
+intersect_brca_luad <- intersect(de_brca, de_luad)
+intersect_brca_luad <- setdiff(intersect_brca_luad, de_coad)
+
+exclusive_coad <- setdiff(de_coad, union(de_luad, de_brca))
+exclusive_luad <- setdiff(de_luad, union(de_coad, de_brca))
+exclusive_brca <- setdiff(de_brca, union(de_coad, de_luad))
+
+venn_data <- list(
+  COAD = de_coad,
+  LUAD = de_luad,
+  BRCA = de_brca
+)
+
+png(filename = paste0("results/Venn_diagram_UP.png"), width = 800, height = 600)
+ggVennDiagram(venn_data, label_alpha = 0, label = "count") +
+  ggplot2::scale_fill_gradient(low = "white", high = "red") +
+  ggplot2::labs(title = "Venn diagram de Up DE miRNAs por tejido") +
+  ggplot2::theme(text = element_text(size = 14))
+dev.off()
+```
+
+Venn diagram of all data DOWN
+```{r}
+de_coad <- rownames(table_coad_all %>% filter(direction == "Down"))
+de_luad <- rownames(table_luad_all %>% filter(direction == "Down"))
+de_brca <- rownames(table_brca_all %>% filter(direction == "Down"))
+
+intersect_all <- Reduce(intersect, list(de_coad, de_luad, de_brca))
+
+intersect_coad_luad <- intersect(de_coad, de_luad)
+intersect_coad_luad <- setdiff(intersect_coad_luad, de_brca)
+intersect_coad_brca <- intersect(de_coad, de_brca)
+intersect_coad_brca <- setdiff(intersect_coad_brca, de_luad)
+intersect_brca_luad <- intersect(de_brca, de_luad)
+intersect_brca_luad <- setdiff(intersect_brca_luad, de_coad)
+
+exclusive_coad <- setdiff(de_coad, union(de_luad, de_brca))
+exclusive_luad <- setdiff(de_luad, union(de_coad, de_brca))
+exclusive_brca <- setdiff(de_brca, union(de_coad, de_luad))
+
+venn_data <- list(
+  COAD = de_coad,
+  LUAD = de_luad,
+  BRCA = de_brca
+)
+
+png(filename = paste0("results/Venn_diagram_Down.png"), width = 800, height = 600)
+ggVennDiagram(venn_data, label_alpha = 0, label = "count") +
+  ggplot2::scale_fill_gradient(low = "white", high = "green") +
+  ggplot2::labs(title = "Venn diagram de Down DE miRNAs por tejido") +
+  ggplot2::theme(text = element_text(size = 14))
+dev.off()
+```
+
+-------------------------------------Delete 60% BRCA and 30% LUAD cases (Balanced)
+```{r}
+set.seed(777)
+
+luad_subset <- clinical_data_all %>% 
+  filter(project_id == "TCGA_LUAD") %>% 
+  slice_sample(n = 334)  # Selecciona exactamente 100 casos aleatorios
+
+brca_subset <- clinical_data_all %>% 
+  filter(project_id == "TCGA_BRCA") %>% 
+  slice_sample(n = 334)
+
+# Casos no LUAD ni BRCA
+non_luad_brca_cases <- clinical_data_all %>% 
+  filter(!(project_id %in% c("TCGA_LUAD", "TCGA_BRCA")))
+
+# Combinar todos
+clinical_data_reduced <- bind_rows(non_luad_brca_cases, luad_subset, brca_subset)
+
+# Filtrar conteos y tabla clínica
+common_samples_all <- intersect(colnames(counts_data_all), clinical_data_reduced$file_name)
+counts_filtered_all <- counts_data_all[, common_samples_all, drop = FALSE]
+clinical_filtered_all <- clinical_data_reduced[clinical_data_reduced$file_name %in% common_samples_all, ]
+clinical_filtered_all <- clinical_filtered_all[match(colnames(counts_filtered_all), clinical_filtered_all$file_name), ]
+group_filtered_all <- factor(clinical_filtered_all$project_id)
+
+# Validación
+stopifnot(ncol(counts_filtered_all) == nrow(clinical_filtered_all))
+stopifnot(all(colnames(counts_filtered_all) == clinical_filtered_all$file_name))
+
+# Explore projects counts
+table(clinical_filtered_all$project_id)
+```
+
+Create a new dge
+```{r}
+dge_all_reduce <- DGEList(counts = counts_filtered_all, group = group_filtered_all)
+keep <- filterByExpr(dge_all_reduce)
+dge_all_reduce <- dge_all_reduce[keep, , keep.lib.sizes = FALSE]
+dge_all_reduce <- calcNormFactors(dge_all_reduce)
+
+# Definir grupos de comparación
+#pair_gropus <- c("TCGA_COAD", "TCGA_LUAD", "TCGA_BRCA")
+#title_gruops <- c("TCGA_COAD", "TCGA_LUAD", "TCGA_BRCA")
+```
+
+compare data prob & adj.P
+```{r}
+table_all_mirnas_balanced <- get_plotbar("TCGA_COAD", "TCGA_LUAD", "TCGA_BRCA",c("TCGA_COAD", "TCGA_LUAD", "TCGA_BRCA"),dge_all_reduce, "Datos balanceados", "DATA_BALANCEDL_ALL")
+```
+
+compare combined data (original vs balanced) prob & adj.P
+```{r}
+table_all_combined <- get_plotbar_combined(
+  "TCGA_COAD", "TCGA_LUAD", "TCGA_BRCA",
+  c("TCGA_COAD", "TCGA_LUAD", "TCGA_BRCA"),
+  dge_all, dge_all_reduce,
+  "Datos Balanceados vs Originales", "ALL_COMBINED"
+)
+```
+
+get plots all data reduce (balanced)
+```{r}
+table_coad_reduce <- get_plots("TCGA_COAD",c("TCGA_COAD", "TCGA_LUAD", "TCGA_BRCA"),dge_all_reduce, "Datos balanceados")
+table_luad_reduce <- get_plots("TCGA_LUAD",c("TCGA_COAD", "TCGA_LUAD", "TCGA_BRCA"),dge_all_reduce, "Datos balanceados")
+table_brca_reduce <- get_plots("TCGA_BRCA",c("TCGA_COAD", "TCGA_LUAD", "TCGA_BRCA"),dge_all_reduce, "Datos balanceados")
+
+table_coad_reduce_2 <- get_plots_combined("TCGA_COAD",c("TCGA_COAD", "TCGA_LUAD", "TCGA_BRCA"),dge_all_reduce, "Datos balanceados")
+table_luad_reduce_2 <- get_plots_combined("TCGA_LUAD",c("TCGA_COAD", "TCGA_LUAD", "TCGA_BRCA"),dge_all_reduce, "Datos balanceados")
+table_brca_reduce_2 <- get_plots_combined("TCGA_BRCA",c("TCGA_COAD", "TCGA_LUAD", "TCGA_BRCA"),dge_all_reduce, "Datos balanceados")
+
+export_table(table_coad_reduce, "coad_projects_balanced")
+export_table(table_luad_reduce, "luad_projects_balanced")
+export_table(table_brca_reduce, "brca_projects_balanced")
+```
+
+```{r}
+table_coad_reduce_2 %>% group_by(dataset) %>% summarize(n()) %>% pull()
+table_luad_reduce_2 %>% group_by(dataset) %>% summarize(n()) %>% pull()
+table_brca_reduce_2 %>% group_by(dataset) %>% summarize(n()) %>% pull()
+```
+
+```{r}
+table_coad_or_ba <- get_plots_combined_ob(table_coad_all, table_coad_reduce, "COAD")
+table_luad_or_ba <- get_plots_combined_ob(table_luad_all, table_luad_reduce, "LUAD")
+table_brca_or_ba <- get_plots_combined_ob(table_brca_all, table_brca_reduce, "BRCA")
+```
+
+```{r}
+table_coad_or_ba %>% group_by(dataset) %>% summarize(n()) %>% pull()
+table_luad_or_ba %>% group_by(dataset) %>% summarize(n()) %>% pull()
+table_brca_or_ba %>% group_by(dataset) %>% summarize(n()) %>% pull()
+
+top10_logFC_coad <- table_coad_or_ba %>%
+  group_by(dataset) %>%
+  slice_max(order_by = abs(logFC), n = 10, with_ties = FALSE) %>%
+  arrange(dataset, desc(abs(logFC)))
+
+top10_logFC_luad <- table_luad_or_ba %>%
+  group_by(dataset) %>%
+  slice_max(order_by = abs(logFC), n = 10, with_ties = FALSE) %>%
+  arrange(dataset, desc(abs(logFC)))
+
+top10_logFC_brca <- table_brca_or_ba %>%
+  group_by(dataset) %>%
+  slice_max(order_by = abs(logFC), n = 10, with_ties = FALSE) %>%
+  arrange(dataset, desc(abs(logFC)))
+```
+
+Venn diagram of all data reduced
+```{r}
+de_coad_reduce <- table_coad_reduce$miRNA
+de_luad_reduce <- table_luad_reduce$miRNA
+de_brca_reduce <- table_brca_reduce$miRNA
+
+intersect_all_reduce <- Reduce(intersect, list(de_coad_reduce, de_luad_reduce, de_brca_reduce))
+
+intersect_coad_luad_reduce <- intersect(de_coad_reduce, de_luad_reduce)
+intersect_coad_luad_reduce <- setdiff(intersect_coad_luad_reduce, de_brca_reduce)
+
+intersect_coad_brca_reduce <- intersect(de_coad_reduce, de_brca_reduce)
+intersect_coad_brca_reduce <- setdiff(intersect_coad_brca_reduce, de_luad_reduce)
+
+intersect_luad_brca_reduce <- intersect(de_luad_reduce, de_brca_reduce)
+intersect_luad_brca_reduce <- setdiff(intersect_luad_brca_reduce, de_coad_reduce)
+
+exclusive_coad_reduce <- setdiff(de_coad_reduce, union(de_luad_reduce, de_brca_reduce))
+exclusive_luad_reduce <- setdiff(de_luad_reduce, union(de_coad_reduce, de_brca_reduce))
+exclusive_brca_reduce <- setdiff(de_brca_reduce, union(de_coad_reduce, de_luad_reduce))
+
+venn_data <- list(
+  COAD = de_coad_reduce,
+  LUAD = de_luad_reduce,
+  BRCA = de_brca_reduce
+)
+
+png(filename = paste0("results/Venn_diagram_all_redice.png"), width = 800, height = 600)
+ggVennDiagram(venn_data, label_alpha = 0, label = "count") +
+  ggplot2::scale_fill_gradient(low = "white", high = "skyblue") +
+  ggplot2::labs(title = "Venn diagram de DE miRNAs por tejido (Datos balanceados)") +
+  ggplot2::theme(text = element_text(size = 14))
+dev.off()
+```
+
+Venn diagram of all data reduced UP
+```{r}
+de_coad_up_reduce <- table_coad_reduce %>% filter(direction == "Up") %>% pull(miRNA)
+de_luad_up_reduce <- table_luad_reduce %>% filter(direction == "Up") %>% pull(miRNA)
+de_brca_up_reduce <- table_brca_reduce %>% filter(direction == "Up") %>% pull(miRNA)
+
+intersect_all_up_reduce <- Reduce(intersect, list(de_coad_up_reduce, de_luad_up_reduce, de_brca_up_reduce))
+
+intersect_coad_luad_up_reduce <- intersect(de_coad_up_reduce, de_luad_up_reduce)
+intersect_coad_luad_up_reduce <- setdiff(intersect_coad_luad_up_reduce, de_brca_up_reduce)
+
+intersect_coad_brca_up_reduce <- intersect(de_coad_up_reduce, de_brca_up_reduce)
+intersect_coad_brca_up_reduce <- setdiff(intersect_coad_brca_up_reduce, de_luad_up_reduce)
+
+intersect_luad_brca_up_reduce <- intersect(de_luad_up_reduce, de_brca_up_reduce)
+intersect_luad_brca_up_reduce <- setdiff(intersect_luad_brca_up_reduce, de_coad_up_reduce)
+
+exclusive_coad_up_reduce <- setdiff(de_coad_up_reduce, union(de_luad_up_reduce, de_brca_up_reduce))
+exclusive_luad_up_reduce <- setdiff(de_luad_up_reduce, union(de_coad_up_reduce, de_brca_up_reduce))
+exclusive_brca_up_reduce <- setdiff(de_brca_up_reduce, union(de_coad_up_reduce, de_luad_up_reduce))
+
+venn_data <- list(
+  COAD = de_coad_up_reduce,
+  LUAD = de_luad_up_reduce,
+  BRCA = de_brca_up_reduce
+)
+
+png(filename = paste0("results/Venn_diagram_all_up_redice.png"), width = 800, height = 600)
+ggVennDiagram(venn_data, label_alpha = 0, label = "count") +
+  ggplot2::scale_fill_gradient(low = "white", high = "red") +
+  ggplot2::labs(title = "Venn diagram de Up DE miRNAs por tejido (Datos balanceados)") +
+  ggplot2::theme(text = element_text(size = 14))
+dev.off()
+```
+
+Venn diagram of all data reduced DOWN
+```{r}
+de_coad_down_reduce <- table_coad_reduce %>% filter(direction == "Down") %>% pull(miRNA)
+de_luad_down_reduce <- table_luad_reduce %>% filter(direction == "Down") %>% pull(miRNA)
+de_brca_down_reduce <- table_brca_reduce %>% filter(direction == "Down") %>% pull(miRNA)
+
+intersect_all_down_reduce <- Reduce(intersect, list(de_coad_down_reduce, de_luad_down_reduce, de_brca_down_reduce))
+
+intersect_coad_luad_down_reduce <- intersect(de_coad_down_reduce, de_luad_down_reduce)
+intersect_coad_luad_down_reduce <- setdiff(intersect_coad_luad_down_reduce, de_brca_down_reduce)
+
+intersect_coad_brca_down_reduce <- intersect(de_coad_down_reduce, de_brca_down_reduce)
+intersect_coad_brca_down_reduce <- setdiff(intersect_coad_brca_down_reduce, de_luad_down_reduce)
+
+intersect_luad_brca_down_reduce <- intersect(de_luad_down_reduce, de_brca_down_reduce)
+intersect_luad_brca_down_reduce <- setdiff(intersect_luad_brca_down_reduce, de_coad_down_reduce)
+
+exclusive_coad_down_reduce <- setdiff(de_coad_down_reduce, union(de_luad_down_reduce, de_brca_down_reduce))
+exclusive_luad_down_reduce <- setdiff(de_luad_down_reduce, union(de_coad_down_reduce, de_brca_down_reduce))
+exclusive_brca_down_reduce <- setdiff(de_brca_down_reduce, union(de_coad_down_reduce, de_luad_down_reduce))
+
+venn_data <- list(
+  COAD = de_coad_down_reduce,
+  LUAD = de_luad_down_reduce,
+  BRCA = de_brca_down_reduce
+)
+
+png(filename = paste0("results/Venn_diagram_all_down_redice.png"), width = 800, height = 600)
+ggVennDiagram(venn_data, label_alpha = 0, label = "count") +
+  ggplot2::scale_fill_gradient(low = "white", high = "green") +
+  ggplot2::labs(title = "Venn diagram de Down DE miRNAs por tejido (Datos balanceados)") +
+  ggplot2::theme(text = element_text(size = 14))
+dev.off()
+```
+
+10% DE miRNA para heatmap
+```{r}
+top_coad_all <- table_coad_reduce %>%
+                        arrange(desc(abs(logFC))) %>%
+                        slice_head(n = ceiling(nrow(table_coad_reduce) * 0.10))
+
+top_coad_all <- top_coad_all %>% arrange(desc(logFC))
+
+top_luad_all <- table_luad_reduce %>%
+                        arrange(desc(abs(logFC))) %>%
+                        slice_head(n = ceiling(nrow(table_luad_reduce) * 0.10))
+
+top_luad_all <- top_luad_all %>% arrange(desc(logFC))
+
+top_brca_all <- table_brca_reduce %>%
+                        arrange(desc(abs(logFC))) %>%
+                        slice_head(n = ceiling(nrow(table_brca_reduce) * 0.10))
+
+top_brca_all <- top_brca_all %>% arrange(desc(logFC))
+```
+
+heatmap for coad vs all DE miRNAs reduced
+```{r}
+plot_heatmap(dge_all_reduce, rownames(top_coad_all), "coad_10", "10% DE miRNAs COAD", w = 1800, h = 900)
+plot_heatmap(dge_all_reduce, rownames(top_luad_all), "luad_10", "10% DE miRNAs LUAD", w = 1800, h = 900)
+plot_heatmap(dge_all_reduce, rownames(top_brca_all), "brca_10", "10% DE miRNAs BRCA", w = 1800, h = 900)
+```
+
+pca plots reduced
+```{r}
+plot_pca(dge_all_reduce, rownames(table_coad_reduce), "COAD", "DE miRNAs (COAD) (Datos Balanceados)")
+plot_pca(dge_all_reduce, rownames(table_luad_reduce), "LUAD", "DE miRNAs (LUAD) (Datos Balanceados)")
+plot_pca(dge_all_reduce, rownames(table_brca_reduce), "BRCA", "DE miRNAs (BRCA) (Datos Balanceados)")
+```
+
+-------------------------------------summarize data
+```{r}
+table_coad_reduce %>% 
+  group_by(direction) %>% 
+  summarize(count = n())
+table_luad_reduce %>% 
+  group_by(direction) %>% 
+  summarize(count = n())
+table_brca_reduce %>% 
+  group_by(direction) %>% 
+  summarize(count = n())
+```
+
+-------------------------------------Target de genes
+```{r}
+# Numero de miRNAs relacionados a tipos de cancer identificados con evidencia experimental en miRCancer
+path_miRCancer <- "miRCancer/miRCancerJune2020.txt"
+miRCancer <- read.table(path_miRCancer, header = TRUE, 
+                          sep = "\t", 
+                          fill = TRUE, 
+                          check.names = FALSE)
+
+# Cantidad de miRNAs registrados en miRCancer
+miRCancer %>% 
+  distinct(mirId) %>% 
+  summarize(count = n())
+```
+
+```{r}
+xfilter_coad <- table_coad_reduce %>% filter(!miRNA %in% miRCancer$mirId)
+xfilter_luad <- table_luad_reduce %>% filter(!miRNA %in% miRCancer$mirId)
+xfilter_brca <- table_brca_reduce %>% filter(!miRNA %in% miRCancer$mirId)
+```
+
+```{r}
+# Calcular totales y coincidencias
+datos_grafico <- data.frame(
+  Categoria = c("miRCancer", "COAD", "LUAD", "BRCA"),
+  Total = c(
+    miRCancer %>% distinct(mirId) %>% summarize(n()) %>% pull(),
+    table_coad_reduce %>% distinct(miRNA) %>% summarize(n()) %>% pull(),
+    table_luad_reduce %>% distinct(miRNA) %>% summarize(n()) %>% pull(),
+    table_brca_reduce %>% distinct(miRNA) %>% summarize(n()) %>% pull()
+  ),
+  Coincidencias = c(
+    NA,  # miRCancer no tiene coincidencias, es la referencia
+    xfilter_coad %>% distinct(miRNA) %>% summarize(n()) %>% pull(),
+    xfilter_luad %>% distinct(miRNA) %>% summarize(n()) %>% pull(),
+    xfilter_brca %>% distinct(miRNA) %>% summarize(n()) %>% pull()
+  )
+)
+
+datos_grafico <- datos_grafico %>%
+  mutate(Categoria = factor(Categoria, levels = c("miRCancer", "COAD", "LUAD", "BRCA")))
+
+ggplot(datos_grafico, aes(x = Categoria)) +
+  geom_bar(
+    aes(y = Total, fill = "Total miRNAs"), 
+    stat = "identity", 
+    position = position_dodge(), 
+    width = 0.7
+  ) +
+  geom_bar(
+    aes(y = Coincidencias, fill = "No coinciden con miRCancer"), 
+    stat = "identity", 
+    position = position_dodge(), 
+    width = 0.7
+  ) +
+  geom_text(
+    aes(y = Total, label = Total), 
+    vjust = -0.5, 
+    position = position_dodge(width = 0.7),
+    size = 3
+  ) +
+  geom_text(
+    aes(y = Coincidencias, label = Coincidencias), 
+    vjust = -0.5, 
+    position = position_dodge(width = 0.7),
+    size = 3
+  ) +
+  labs(
+    title = "miRNAs diferencialmente expresados y coincidencias con miRCancer",
+    x = "Conjunto de datos",
+    y = "Número de miRNAs",
+    fill = ""
+  ) +
+  scale_fill_manual(values = c("Total miRNAs" = "skyblue", "No coinciden con miRCancer" = "salmon")) +
+  theme_minimal() +
+  theme(legend.position = "top")
+
+ggsave(paste0("results/sumarized_total_miRCancer.png"), width = 10, height = 8, bg = "white")
+```
+
+```{r}
+# Numero de miRNAs relacionados a tipos de cancer identificados con evidencia experimental en cancer mirna census
+path_CMC <- "CMC/list_of_CMC_miRNA_genes_with_characteristics.xlsx"
+CMC <- read_excel(path_CMC, sheet = "Table_S9", skip = 1)
+
+# Cantidad de miRNAs registrados en miRCancer
+CMC %>% 
+  distinct(`miRNA precursor/locus ID (miRBase)`) %>% 
+  summarize(count = n())
+```
+
+```{r}
+yfilter_coad <- table_coad_reduce %>% filter(!miRNA %in% CMC$`miRNA precursor/locus ID (miRBase)`)
+yfilter_luad <- table_luad_reduce %>% filter(!miRNA %in% CMC$`miRNA precursor/locus ID (miRBase)`)
+yfilter_brca <- table_brca_reduce %>% filter(!miRNA %in% CMC$`miRNA precursor/locus ID (miRBase)`)
+```
+
+```{r}
+# Calcular totales y coincidencias
+datos_grafico <- data.frame(
+  Categoria = c("CMC", "COAD", "LUAD", "BRCA"),
+  Total = c(
+    CMC %>% distinct(`miRNA precursor/locus ID (miRBase)`) %>% summarize(n()) %>% pull(),
+    table_coad_reduce %>% distinct(miRNA) %>% summarize(n()) %>% pull(),
+    table_luad_reduce %>% distinct(miRNA) %>% summarize(n()) %>% pull(),
+    table_brca_reduce %>% distinct(miRNA) %>% summarize(n()) %>% pull()
+  ),
+  Coincidencias = c(
+    NA,  # miRCancer no tiene coincidencias, es la referencia
+    yfilter_coad %>% distinct(miRNA) %>% summarize(n()) %>% pull(),
+    yfilter_luad %>% distinct(miRNA) %>% summarize(n()) %>% pull(),
+    yfilter_brca %>% distinct(miRNA) %>% summarize(n()) %>% pull()
+  )
+)
+
+datos_grafico <- datos_grafico %>%
+  mutate(Categoria = factor(Categoria, levels = c("CMC", "COAD", "LUAD", "BRCA")))
+
+ggplot(datos_grafico, aes(x = Categoria)) +
+  geom_bar(
+    aes(y = Total, fill = "Total miRNAs"), 
+    stat = "identity", 
+    position = position_dodge(), 
+    width = 0.7
+  ) +
+  geom_bar(
+    aes(y = Coincidencias, fill = "No coinciden con CMC"), 
+    stat = "identity", 
+    position = position_dodge(), 
+    width = 0.7
+  ) +
+  geom_text(
+    aes(y = Total, label = Total), 
+    vjust = -0.5, 
+    position = position_dodge(width = 0.7),
+    size = 3
+  ) +
+  geom_text(
+    aes(y = Coincidencias, label = Coincidencias), 
+    vjust = -0.5, 
+    position = position_dodge(width = 0.7),
+    size = 3
+  ) +
+  labs(
+    title = "miRNAs diferencialmente expresados y coincidencias con CMC",
+    x = "Conjunto de datos",
+    y = "Número de miRNAs",
+    fill = ""
+  ) +
+  scale_fill_manual(values = c("Total miRNAs" = "skyblue", "No coinciden con CMC" = "salmon")) +
+  theme_minimal() +
+  theme(legend.position = "top")
+
+ggsave(paste0("results/sumarized_total_cmc.png"), width = 10, height = 8, bg = "white")
+```
+
+```{r}
+# Numero de miRNAs identificados con evidencia experimental en targetscan
+path_target_scan <- "targetscan/Predicted_Targets_Context_Scores.default_predictions.txt"
+target_scan <- read.table(path_target_scan, header = TRUE, 
+                          sep = "\t", 
+                          fill = TRUE, 
+                          check.names = FALSE)
+target_scan <- target_scan %>%
+  filter(str_detect(miRNA, "^hsa"))
+
+target_scan <- target_scan %>%
+  mutate(miRNA = gsub("miR", "mir", miRNA))
+
+#merged <- table_coad_reduce %>%
+#  left_join(target_scan, by = c("miRNA" = "miRNA"))
+#merged <- merged %>%
+#    rowwise() %>%
+#    mutate(project = case_when(
+#      `Gene Symbol` %in% intogen_data_coad$Symbol ~ "COAD",
+#      TRUE ~ "NA"
+#    ))
+#results_coad <- data.frame(
+#  miRNA = merged$miRNA,
+#  logFC = merged$logFC,
+#  direction = merged$direction,
+#  gen = merged$`Gene Symbol`,
+#  project = merged$project
+#)
+#results_coad <- results_coad %>%
+#  filter(project == "COAD")
+
+# Cantidad de miRNAs registrados en targetscan
+target_scan %>% 
+  distinct(miRNA) %>% 
+  summarize(count = n())
+```
+
+genes target coad
+```{r}
+multi_data <- get_multimir(mirna = table_coad_reduce$miRNA, table = "validated", summary = TRUE)
+  
+multi_df <- multi_data@data %>%
+  dplyr::select(mature_mirna_id, target_symbol) %>%
+  distinct()
+multi_df <- multi_df %>%
+  mutate(mature_mirna_id = gsub("miR", "mir", mature_mirna_id))
+
+export_table(multi_df, "multimir_genes_target_coad")
+
+merged <- table_coad_reduce %>%
+  left_join(multi_df, by = c("miRNA" = "mature_mirna_id"))
+merged <- merged %>%
+    rowwise() %>%
+    mutate(project = case_when(
+      target_symbol %in% intogen_data_coad$Symbol ~ "COAD",
+      TRUE ~ "NA"
+    ))
+merged_coad <- merged
+export_table(merged_coad, "genes_target_coad")
+last_coad <- merged_coad %>% filter(miRNA %in% c("hsa-mir-205", "hsa-mir-196b"))
+
+results_coad <- data.frame(
+  miRNA = merged$miRNA,
+  logFC = merged$logFC,
+  direction = merged$direction,
+  gen = merged$target_symbol,
+  project = merged$project
+)
+results_coad <- results_coad %>%
+  filter(project == "COAD")
+export_table(results_coad, "genes_driver_coad")
+```
+
+genes target luad
+```{r}
+multi_data <- get_multimir(mirna = table_luad_reduce$miRNA, table = "validated", summary = TRUE)
+  
+multi_df <- multi_data@data %>%
+  dplyr::select(mature_mirna_id, target_symbol) %>%
+  distinct()
+multi_df <- multi_df %>%
+  mutate(mature_mirna_id = gsub("miR", "mir", mature_mirna_id))
+
+export_table(multi_df, "multimir_genes_target_luad")
+
+merged <- table_luad_reduce %>%
+  left_join(multi_df, by = c("miRNA" = "mature_mirna_id"))
+merged <- merged %>%
+    rowwise() %>%
+    mutate(project = case_when(
+      target_symbol %in% intogen_data_luad$Symbol ~ "LUAD",
+      TRUE ~ "NA"
+    ))
+merged_luad <- merged
+export_table(merged_luad, "genes_target_luad")
+last_luad <- merged_luad %>% filter(miRNA %in% c("hsa-mir-196b", "hsa-mir-34c"))
+
+results_luad <- data.frame(
+  miRNA = merged$miRNA,
+  logFC = merged$logFC,
+  direction = merged$direction,
+  gen = merged$target_symbol,
+  project = merged$project
+)
+results_luad <- results_luad %>%
+  filter(project == "LUAD")
+export_table(results_luad, "genes_driver_luad")
+```
+
+genes target brca
+```{r}
+multi_data <- get_multimir(mirna = table_brca_reduce$miRNA, table = "validated", summary = TRUE)
+  
+multi_df <- multi_data@data %>%
+  dplyr::select(mature_mirna_id, target_symbol) %>%
+  distinct()
+multi_df <- multi_df %>%
+  mutate(mature_mirna_id = gsub("miR", "mir", mature_mirna_id))
+
+export_table(multi_df, "multimir_genes_target_brca")
+
+merged <- table_brca_reduce %>%
+  left_join(multi_df, by = c("miRNA" = "mature_mirna_id"))
+merged <- merged %>%
+    rowwise() %>%
+    mutate(project = case_when(
+      target_symbol %in% intogen_data_brca$Symbol ~ "BRCA",
+      TRUE ~ "NA"
+    ))
+merged_brca <- merged
+export_table(merged_brca, "genes_target_brca")
+last_brca <- merged_brca %>% filter(miRNA %in% c("hsa-mir-205", "hsa-mir-552"))
+
+results_brca <- data.frame(
+  miRNA = merged$miRNA,
+  logFC = merged$logFC,
+  direction = merged$direction,
+  gen = merged$target_symbol,
+  project = merged$project
+)
+results_brca <- results_brca %>%
+  filter(project == "BRCA")
+
+export_table(results_brca, "genes_driver_brca")
+```
+
+load dbDEMC data
+```{r}
+dbDEMC <- read.table("dbDEMC/miRExpAll.txt", header = TRUE, 
+                          sep = '\t', 
+                          fill = TRUE, 
+                          check.names = FALSE, 
+                          na.strings = "--")
+
+dbDEMC <- data.frame(
+  miRNA = dbDEMC$miRNA_ID,
+  cancerType = dbDEMC$CancerType,
+  experimentalDesing = dbDEMC$ExperimentalDesign,
+  logFC = dbDEMC$logFC,
+  status = dbDEMC$Status
+)
+
+dbDEMC <- dbDEMC %>%
+  mutate(miRNA = gsub("miR", "mir", miRNA))
+
+# Cantidad de miRNAs registrados en dbDEMC
+dbDEMC %>% 
+  distinct(miRNA) %>% 
+  summarize(count = n())
+```
+
+```{r}
+wfilter_coad <- table_coad_reduce %>% filter(!miRNA %in% dbDEMC$miRNA)
+wfilter_luad <- table_luad_reduce %>% filter(!miRNA %in% dbDEMC$miRNA)
+wfilter_brca <- table_brca_reduce %>% filter(!miRNA %in% dbDEMC$miRNA)
+```
+
+```{r}
+# Calcular totales y coincidencias
+datos_grafico <- data.frame(
+  Categoria = c("dbDEMC", "COAD", "LUAD", "BRCA"),
+  Total = c(
+    dbDEMC %>% distinct(miRNA) %>% summarize(n()) %>% pull(),
+    table_coad_reduce %>% distinct(miRNA) %>% summarize(n()) %>% pull(),
+    table_luad_reduce %>% distinct(miRNA) %>% summarize(n()) %>% pull(),
+    table_brca_reduce %>% distinct(miRNA) %>% summarize(n()) %>% pull()
+  ),
+  Coincidencias = c(
+    NA,  # miRCancer no tiene coincidencias, es la referencia
+    wfilter_coad %>% distinct(miRNA) %>% summarize(n()) %>% pull(),
+    wfilter_luad %>% distinct(miRNA) %>% summarize(n()) %>% pull(),
+    wfilter_brca %>% distinct(miRNA) %>% summarize(n()) %>% pull()
+  )
+)
+
+datos_grafico <- datos_grafico %>%
+  mutate(Categoria = factor(Categoria, levels = c("dbDEMC", "COAD", "LUAD", "BRCA")))
+
+ggplot(datos_grafico, aes(x = Categoria)) +
+  geom_bar(
+    aes(y = Total, fill = "Total miRNAs"), 
+    stat = "identity", 
+    position = position_dodge(), 
+    width = 0.7
+  ) +
+  geom_bar(
+    aes(y = Coincidencias, fill = "No coinciden con dbDEMC"), 
+    stat = "identity", 
+    position = position_dodge(), 
+    width = 0.7
+  ) +
+  geom_text(
+    aes(y = Total, label = Total), 
+    vjust = -0.5, 
+    position = position_dodge(width = 0.7),
+    size = 3
+  ) +
+  geom_text(
+    aes(y = Coincidencias, label = Coincidencias), 
+    vjust = -0.5, 
+    position = position_dodge(width = 0.7),
+    size = 3
+  ) +
+  labs(
+    title = "miRNAs diferencialmente expresados y coincidencias con dbDEMC",
+    x = "Conjunto de datos",
+    y = "Número de miRNAs",
+    fill = ""
+  ) +
+  scale_fill_manual(values = c("Total miRNAs" = "skyblue", "No coinciden con dbDEMC" = "salmon")) +
+  theme_minimal() +
+  theme(legend.position = "top")
+
+ggsave(paste0("results/sumarized_total_dbDEMC.png"), width = 10, height = 8, bg = "white")
+```
+
+```{r}
+dbDEMC_107 <- dbDEMC %>%
+  filter(
+    miRNA == "hsa-miR-192",
+    cancerType %in% c("breast cancer", "colorectal cancer", "colon cancer", "lung cancer"),
+    experimentalDesing == "cancer vs normal"
+  )
+```
+
+
+
+
