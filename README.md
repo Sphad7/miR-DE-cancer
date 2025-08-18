@@ -1,4 +1,4 @@
-# flujo de trabajo de análisis para micro RNAs diferencialmente expresados
+# Análisis para micro RNAs diferencialmente expresados
 
 Este repositorio contiene un flujo de trabajo desarrollado en **RStudio** para el análisis de expresión diferencial de microRNAs (miRNAs) en proyectos de cáncer del TCGA (COAD, LUAD, BRCA). El proceso analítico sigue una secuencia estructurada que garantiza resultados robustos y reproducibles.
 
